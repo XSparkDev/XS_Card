@@ -6,7 +6,6 @@ import {
   ScrollView,
   TouchableOpacity,
   Alert,
-  Share,
   Dimensions,
   ActivityIndicator,
   Platform,

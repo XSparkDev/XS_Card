@@ -1,6 +1,6 @@
 import { API_BASE_URL } from '../utils/api';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Share } from 'react-native';
+import { presentShareSheet } from './shareService';
 import {
   Event,
   EventRegistration,
@@ -402,7 +402,6 @@ export const exportAttendeesToCSV = async (eventId: string, attendees: EventAtte
     ]);
 
     // Create CSV string with metadata
-    const timestamp = new Date().toISOString().split('T')[0];
     const exportTime = new Date().toLocaleString();
     
     const csvContent = [
@@ -425,40 +424,30 @@ export const exportAttendeesToCSV = async (eventId: string, attendees: EventAtte
       )
     ].join('\n');
 
-    // Generate filename with timestamp
-    const filename = `${eventTitle.replace(/[^a-zA-Z0-9]/g, '_')}_attendees_${timestamp}.csv`;
-
-    // Use React Native Share API
-    const shareOptions = {
+    // Straight to the native share sheet, via the app's single share entry point.
+    const result = await presentShareSheet({
       title: 'Export Attendees',
       message: `${eventTitle} - Attendees List (${attendees.length} total, ${checkedInCount} checked in)`,
       url: `data:text/csv;charset=utf-8,${encodeURIComponent(csvContent)}`,
-      subject: `${eventTitle} - Attendees Export`,
-      filename: filename,
-    };
+    });
 
-    const result = await Share.share(shareOptions);
+    if (result.outcome === 'failed') {
+      throw result.error;
+    }
 
-    // Handle different share results
-    if (result.action === Share.sharedAction) {
-      return {
-        success: true,
-        message: 'Attendees exported successfully',
-        result: result
-      };
-    } else if (result.action === Share.dismissedAction) {
+    if (result.outcome === 'dismissed') {
       return {
         success: false,
         message: 'Export cancelled by user',
-        result: result
-      };
-    } else {
-      return {
-        success: true,
-        message: 'Export completed',
-        result: result
+        result: result.raw
       };
     }
+
+    return {
+      success: true,
+      message: 'Attendees exported successfully',
+      result: result.raw
+    };
   } catch (error) {
     console.error('Error exporting attendees:', error);
     return {

@@ -13,13 +13,14 @@ import {
   RefreshControl,
   ActivityIndicator,
   SafeAreaView,
-  Share,
   Dimensions,
   Pressable,
   InteractionManager,
   TouchableWithoutFeedback,
   Platform,
+  Animated,
 } from 'react-native';
+import { BlurView } from 'expo-blur';
 import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -28,6 +29,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Clipboard from 'expo-clipboard';
 import * as FileSystem from 'expo-file-system';
 import RNShare from 'react-native-share';
+import { presentShareSheet, buildContactShare, buildCardShare } from '../../services/shareService';
 
 // Local imports
 import { COLORS } from '../../constants/colors';
@@ -41,7 +43,7 @@ import {
   authenticatedFetchWithRefresh,
   useToast 
 } from '../../utils/api';
-import { formatTimestamp } from '../../utils/dateFormatter';
+import { formatScanTime } from '../../utils/dateFormatter';
 import { AuthManager } from '../../utils/authManager';
 import GradientAvatar from '../../components/GradientAvatar';
 import { getPlanLimits, UserPlan } from '../../utils/userPlan';
@@ -50,6 +52,7 @@ import FeatureTip from '../../components/FeatureTip';
 import ContactDetailPanel from '../../components/ContactDetailPanel';
 import AddContactPanel from '../../components/AddContactPanel';
 import { tabBarScrollY } from '../../utils/tabBarScroll';
+import { saveToDeviceContacts } from '../../utils/saveToDeviceContacts';
 
 // Constants
 const FREE_PLAN_CONTACT_LIMIT = 20;
@@ -83,6 +86,13 @@ interface Contact {
   company?: string;
   howWeMet: string;
   createdAt: string | Timestamp;
+  // Absolute capture instant + the zone the scan happened in. Supplied by the
+  // API alongside `createdAt`; null on contacts saved before this shipped.
+  // See backend/utils/contactSerializer.js for the contract.
+  createdAtISO?: string | null;
+  createdAtMs?: number | null;
+  scanTimeZone?: string | null;
+  scanUtcOffsetMinutes?: number | null;
   // Contact linking fields
   isXsCardUser?: boolean;
   sourceUserId?: string;
@@ -171,14 +181,6 @@ const buildCardFilterOptions = (cards: UserCardRecord[]): UserCardFilterOption[]
     };
   });
 };
-
-interface ShareOption {
-  id: string;
-  name: string;
-  icon: 'whatsapp' | 'send' | 'email' | 'more-horiz' | 'linkedin';
-  color: string;
-  action: (contact?: Contact) => Promise<void>;
-}
 
 // Lazy Contact Image Component
 interface LazyContactImageProps {
@@ -410,6 +412,47 @@ const openContactLocationInMaps = (location: ContactLocation) => {
   });
 };
 
+// Every user-facing field a saved Contact can actually hold, formatted as one
+// "Label: value" line each — the text behind "Copy all". Reuses the same
+// formatters as the individual Copy actions above (formatPhoneWithCountryCode,
+// formatScanTime, getContactLocationLabel) so both stay in sync with the real
+// Contact model; only populated fields produce a line.
+const buildContactCopyAllText = (contact: Contact): string => {
+  const fullName = [String(contact.name || '').trim(), String(contact.surname || '').trim()]
+    .filter(Boolean)
+    .join(' ');
+  const phone = formatPhoneWithCountryCode(contact.phone || '').trim();
+  const email = String(contact.email || '').trim();
+  const company = String(contact.company || '').trim();
+  const metAt = String(contact.howWeMet || '').trim();
+  const dateMet = formatScanTime(contact).viewerLocal.trim();
+  const location = hasContactLocation(contact.location)
+    ? getContactLocationLabel(contact.location)
+    : '';
+
+  const lines: [string, string][] = [
+    ['Name', fullName],
+    ['Phone', phone],
+    ['Email', email],
+    ['Company', company],
+    ['Met at', metAt],
+    ['Date met', dateMet],
+    ['Location', location],
+  ];
+
+  return lines
+    .filter(([, value]) => !!value)
+    .map(([label, value]) => `${label}: ${value}`)
+    .join('\n');
+};
+
+// Stable key for a contact — used to track per-contact states like calendar
+// invite activation without relying on potentially missing `id` fields.
+// Named distinctly from the component-scoped `getContactKey` (which builds a
+// multi-field key for selection logic) so it is never shadowed.
+const getCalendarContactKey = (c: { name: string; phone: string }): string =>
+  `${c.name}::${c.phone}`;
+
 // Follow-up status badge + "Mark as Contacted" action shown inside each contact card.
 type FollowUpRowProps = {
   contact: Contact;
@@ -417,9 +460,15 @@ type FollowUpRowProps = {
   contacts: Contact[];
   userId: string | null;
   onStatusChange: (updated: Contact) => void;
+  /**
+   * Called when the user taps the "Follow-Up Active" badge. Opens the same
+   * contact detail panel a card tap would (for this exact contact) with
+   * "Book a Meeting" already available in it — see handleFollowUpActivePress.
+   */
+  onFollowUpActivePress: (contact: Contact, displayIndex: number, touchY: number) => void;
 };
 
-function FollowUpRow({ contact, displayIndex, contacts, userId, onStatusChange }: FollowUpRowProps) {
+function FollowUpRow({ contact, displayIndex, contacts, userId, onStatusChange, onFollowUpActivePress }: FollowUpRowProps) {
   const [loading, setLoading] = React.useState(false);
   const toast = useToast();
 
@@ -449,7 +498,7 @@ function FollowUpRow({ contact, displayIndex, contacts, userId, onStatusChange }
       const res = await authenticatedFetchWithRefresh(url, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ followUpStatus: 'contacted' }),
+        body: JSON.stringify({ status: 'contacted' }),
       });
       if (!res.ok) throw new Error('Failed to update status');
       onStatusChange({ ...contact, followUpStatus: 'contacted' });
@@ -462,9 +511,24 @@ function FollowUpRow({ contact, displayIndex, contacts, userId, onStatusChange }
 
   return (
     <View style={followUpStyles.row}>
-      <View style={[followUpStyles.badge, { backgroundColor: badgeColor[status] ?? '#888888' }]}>
+      {/* Badge is tappable when active — opens this contact's detail panel
+          directly (same as tapping the card) with "Book a Meeting" already
+          available in it. This is a sibling TouchableOpacity to "Mark as
+          Contacted" below, both nested inside the contact card's own
+          TouchableOpacity (see the card render further down). RN's responder
+          system isolates the press to whichever nested touchable was actually
+          tapped, so this never also fires the card's own onPress — exactly
+          like "Mark as Contacted" already doesn't today. */}
+      <TouchableOpacity
+        style={[followUpStyles.badge, { backgroundColor: badgeColor[status] ?? '#888888' }]}
+        activeOpacity={status === 'active' ? 0.7 : 1}
+        onPress={(e) => {
+          if (status === 'active') onFollowUpActivePress(contact, displayIndex, e.nativeEvent.pageY);
+        }}
+        disabled={status !== 'active'}
+      >
         <Text style={followUpStyles.badgeText}>{badgeLabel[status] ?? status}</Text>
-      </View>
+      </TouchableOpacity>
       {status === 'active' && (
         <TouchableOpacity
           style={followUpStyles.btn}
@@ -488,32 +552,58 @@ const followUpStyles = StyleSheet.create({
     // its content width. Stretch so each indicator gets a true 50% share.
     alignSelf: 'stretch',
   },
+  // Both pills share one geometry so they read as a single component pair:
+  // same radius, same padding, same height. Only the fill colour differs.
   badge: {
     flex: 1,
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    borderRadius: 9,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
     marginRight: 3,
     alignItems: 'center',
-  },
-  badgeText: {
-    color: '#ffffff',
-    fontSize: 11,
-    fontWeight: '600',
+    justifyContent: 'center',
   },
   btn: {
     flex: 1,
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    borderRadius: 9,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
     backgroundColor: '#FF4B6E',
     marginLeft: 3,
     alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Shared type: Medium rather than SemiBold for a lighter, more refined
+  // texture. The app maps fontWeight -> a real Montserrat face (see
+  // utils/globalFont), so '500' resolves to Montserrat_500Medium on both
+  // platforms — Android cannot synthesize weights, so this matters.
+  //
+  // Dropping weight would normally cost legibility on a saturated fill, so it
+  // is bought back without going bolder: a hairline dark shadow separates the
+  // glyphs from the colour behind them, and the slight letter-spacing keeps
+  // them crisp at 10px. lineHeight is explicit so the two pills are exactly
+  // the same height and nothing clips on Android.
+  badgeText: {
+    color: '#ffffff',
+    fontSize: 10,
+    fontWeight: '500',
+    letterSpacing: 0.2,
+    lineHeight: 13,
+    textAlign: 'center',
+    textShadowColor: 'rgba(0, 0, 0, 0.20)',
+    textShadowOffset: { width: 0, height: 0.5 },
+    textShadowRadius: 1.5,
   },
   btnText: {
     color: '#ffffff',
-    fontSize: 11,
-    fontWeight: '600',
+    fontSize: 10,
+    fontWeight: '500',
+    letterSpacing: 0.2,
+    lineHeight: 13,
+    textAlign: 'center',
+    textShadowColor: 'rgba(0, 0, 0, 0.20)',
+    textShadowOffset: { width: 0, height: 0.5 },
+    textShadowRadius: 1.5,
   },
 });
 
@@ -526,7 +616,7 @@ export default function ContactsScreen() {
   // Core state
   const [userId, setUserId] = useState<string | null>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
-  const { triggerUpsell, isFreeUser: isFreeUserFromPlan, isLoadingUserStatus } = usePremiumUpsell();
+  const { triggerUpsell, isFreeUser: isFreeUserFromPlan, isLoadingUserStatus, isPremium } = usePremiumUpsell();
   const [isLoading, setIsLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -542,8 +632,6 @@ export default function ContactsScreen() {
   const [remainingContacts, setRemainingContacts] = useState<number | 'unlimited'>(FREE_PLAN_CONTACT_LIMIT);
   
   // Modal states
-  const [isShareModalVisible, setIsShareModalVisible] = useState(false);
-  const [isContactOptionsVisible, setIsContactOptionsVisible] = useState(false);
   const [isCopyFieldSheetVisible, setIsCopyFieldSheetVisible] = useState(false);
   const [showLimitModal, setShowLimitModal] = useState(false);
   
@@ -552,6 +640,17 @@ export default function ContactsScreen() {
   const [contactPanelDockedTop, setContactPanelDockedTop] = useState(0);
   const [contactPanelContact, setContactPanelContact] = useState<Contact | null>(null);
   const [contactPanelIndex, setContactPanelIndex] = useState(0);
+  // Per-contact calendar-invite activation — session-specific. A contact's key
+  // lands in this Set as soon as the user taps "Follow-Up Active" (see
+  // handleFollowUpActivePress), making the "Book a Meeting" button visible in
+  // that contact's detail panel. There is no separate "Create Calendar
+  // Invite" step anymore — this Set is populated automatically, in the same
+  // gesture that opens the panel.
+  const [calendarInviteContacts, setCalendarInviteContacts] = useState<Set<string>>(new Set());
+  // Screen-absolute bottom edge of the search bar — the detail panel's
+  // expanded/FULL snap position stops here so search always stays visible.
+  const searchContainerRef = useRef<View>(null);
+  const [contactPanelExpandedTop, setContactPanelExpandedTop] = useState(0);
   // Refs that let us scroll a tapped contact up into the visible "priority" zone
   // above the docked panel (so the panel stops right at the contact's bottom and
   // the space above stays scrollable for picking another contact).
@@ -561,14 +660,18 @@ export default function ContactsScreen() {
   const cardLayouts = useRef<Map<string, { y: number; height: number }>>(new Map());
 
   // Selected items
-  const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
-  const [selectedContactForOptions, setSelectedContactForOptions] = useState<Contact | null>(null);
   const [selectedContactForCopy, setSelectedContactForCopy] = useState<Contact | null>(null);
   const [pendingShareContact, setPendingShareContact] = useState<Contact | null>(null);
+  // Same deferred-close need as share: presentFormAsync's native "add contact"
+  // screen can't be shown while our own <Modal> still owns the window.
+  const [pendingSaveToDeviceContact, setPendingSaveToDeviceContact] = useState<Contact | null>(null);
+  // Drives the iOS-style "pop" of the long-press context group (selected card +
+  // action menu): scale + fade in on open. Native driver, so it never touches
+  // the JS thread mid-gesture.
+  const contextMenuAnim = useRef(new Animated.Value(0)).current;
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedContactKeys, setSelectedContactKeys] = useState<Set<string>>(new Set());
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
-  const [pressedCopyRowId, setPressedCopyRowId] = useState<string | null>(null);
   const [showUpsellModal, setShowUpsellModal] = useState(false);
   const [showUpsellInfoModal, setShowUpsellInfoModal] = useState(false);
   const [upsellDontShow, setUpsellDontShow] = useState(false);
@@ -664,6 +767,29 @@ export default function ContactsScreen() {
     setSelectedContactKeys(new Set([key]));
   }, [getContactKey, isSelectionMode]);
 
+  // One definition of every copyable field: the icon, its label, and the short
+  // line explaining what the copy is useful for. Driving the sheet from this
+  // keeps the rows uniform and makes adding a field a one-line change.
+  const COPY_FIELDS: {
+    field: 'phone' | 'nameShort' | 'email' | 'metAt' | 'dateMet' | 'fullName';
+    icon: keyof typeof MaterialIcons.glyphMap;
+    label: string;
+    hint: string;
+  }[] = [
+    { field: 'phone', icon: 'phone', label: 'Phone number',
+      hint: 'Copy this number to call, message, or save it anywhere.' },
+    { field: 'email', icon: 'email', label: 'Email address',
+      hint: 'Copy this address to send an email from your preferred app.' },
+    { field: 'fullName', icon: 'badge', label: 'Full name',
+      hint: 'Copy the full name for forms, notes, or introductions.' },
+    { field: 'nameShort', icon: 'person', label: 'Display name',
+      hint: 'Copy the short name for quick, informal reference.' },
+    { field: 'metAt', icon: 'place', label: 'Met at',
+      hint: 'Copy where you met for context or navigation.' },
+    { field: 'dateMet', icon: 'event', label: 'Date met',
+      hint: 'Copy the date you connected for your own records.' },
+  ];
+
   const openCopyFieldSheet = useCallback((contact: Contact) => {
     setSelectedContactForCopy(contact);
     setIsCopyFieldSheetVisible(true);
@@ -723,7 +849,7 @@ export default function ContactsScreen() {
           label = 'Met at';
           break;
         case 'dateMet':
-          value = formatTimestamp(contact.createdAt);
+          value = formatScanTime(contact).viewerLocal;
           label = 'Date met';
           break;
         case 'fullName':
@@ -759,6 +885,35 @@ export default function ContactsScreen() {
     [closeCopyFieldSheet, showCopyToast],
   );
 
+  // "Copy all" — every populated field buildContactCopyAllText finds on this
+  // contact, as one clipboard write. Same dismiss-then-copy order and same
+  // success/error toast as the individual fields above.
+  const copyAllContactInfo = useCallback(
+    async (contact: Contact) => {
+      const text = buildContactCopyAllText(contact);
+
+      closeCopyFieldSheet();
+
+      if (!text) {
+        showCopyToast('error', 'Copy Failed', 'No contact information available to copy.');
+        return;
+      }
+
+      try {
+        await Clipboard.setStringAsync(text);
+        showCopyToast('success', 'Copied', 'All contact information copied to clipboard');
+      } catch (error) {
+        console.error('Error copying all contact info to clipboard:', error);
+        showCopyToast(
+          'error',
+          'Copy Failed',
+          'Unable to copy to clipboard. Please try again.',
+        );
+      }
+    },
+    [closeCopyFieldSheet, showCopyToast],
+  );
+
   const copyToClipboard = useCallback(
     async (label: string, value: string) => {
       const safeValue = String(value || '').trim();
@@ -782,31 +937,158 @@ export default function ContactsScreen() {
     [showCopyToast],
   );
 
+  // Same endpoint/logic as FollowUpRow's own markAsContacted below, so the
+  // action sheet and the inline card badge never disagree about how this
+  // updates. displayIndex is recovered by identity lookup, exactly as
+  // handleDeleteContact already does for the same reason (the backend index
+  // is the array's mirror image of the display index).
+  const handleMarkAsContacted = useCallback(
+    async (contact: Contact) => {
+      if (!userId) return;
+      const displayIndex = contacts.findIndex((c) => c === contact);
+      if (displayIndex === -1) return;
+      try {
+        const backendIndex = contacts.length - 1 - displayIndex;
+        const url = ENDPOINTS.UPDATE_FOLLOW_UP_STATUS
+          .replace(':userId', userId)
+          .replace(':index', String(backendIndex));
+        const res = await authenticatedFetchWithRefresh(url, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'contacted' }),
+        });
+        if (!res.ok) throw new Error('Failed to update status');
+        setContacts((prev) =>
+          prev.map((c) => (c === contact ? { ...c, followUpStatus: 'contacted' } : c)),
+        );
+        toast.success('Marked as Contacted', `${contact.name} ${contact.surname}`.trim());
+      } catch {
+        toast.error('Update Failed', 'Could not update follow-up status');
+      }
+    },
+    [userId, contacts, toast],
+  );
+
+  // Activates the calendar-invite state for a specific contact, so the
+  // "Book a Meeting" button becomes visible in that contact's detail panel.
+  // Premium-gated with the same copy as the existing Calendar entry points.
+  // Called automatically from handleFollowUpActivePress below — there is no
+  // dedicated "Create Calendar Invite" button anymore, but this function
+  // (and the Set it populates) is otherwise unchanged and still reused as-is.
+  const handleCreateCalendarInvite = useCallback(
+    (contact: Contact) => {
+      if (triggerUpsell({
+        featureName: 'Calendar',
+        description: 'The Calendar gives you full control over your event schedule. Upgrade to Premium to unlock it.',
+        icon: 'calendar-clock',
+        bodyText: 'Never miss an event. You have contacts ready to create an appointment and send a real invite.',
+      })) return;
+
+      const key = getCalendarContactKey(contact);
+      setCalendarInviteContacts((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      toast.success('Calendar Invite', `"Book a Meeting" is now available for ${contact.name}`);
+    },
+    [triggerUpsell, toast],
+  );
+
+  // Opens the meeting-booking flow for a contact from the detail panel, using
+  // the same navigation path as the long-press action sheet's "Book a Meeting".
+  const handleBookMeeting = useCallback(
+    (contact: Contact) => {
+      // Close the contact modal so it doesn't stack behind Calendar.
+      setContactPanelVisible(false);
+      (navigation as any).navigate('AdminDashboard', {
+        screen: 'Calendar',
+        params: { presetContact: contact },
+      });
+    },
+    [navigation],
+  );
+
   // ============= CORE FUNCTIONS =============
 
+  /**
+   * Share a saved contact, or — with no argument — the user's own card.
+   * Goes straight to the OS share sheet; there is no intermediate picker.
+   */
   const handleShare = useCallback(async (contact?: Contact) => {
     try {
       if (!contact && remainingContacts === 0) {
         setShowLimitModal(true);
         return;
       }
-      setSelectedContact(contact || null);
-      setIsShareModalVisible(true);
+
+      let payload;
+      if (contact) {
+        payload = buildContactShare(contact, formatPhoneWithCountryCode);
+      } else {
+        const storedUserData = await AsyncStorage.getItem('userData');
+        if (!storedUserData) {
+          toast.error('Data Error', 'User data not available');
+          return;
+        }
+        payload = buildCardShare(API_BASE_URL, JSON.parse(storedUserData).id);
+      }
+
+      const result = await presentShareSheet(payload);
+      if (result.outcome === 'failed') {
+        toast.error('Share Failed', 'Could not open share options');
+      }
     } catch (error) {
       toast.error('Sharing Failed', 'Failed to prepare sharing');
     }
   }, [remainingContacts]);
 
-  // Handle pending share when contact options modal is fully closed
+  // Handle pending share once the contact action sheet is fully closed. Still
+  // required with the native sheet: iOS cannot present UIActivityViewController
+  // while a React Native <Modal> owns the window, so the share waits for the
+  // dismissal animation to finish.
   useEffect(() => {
-    if (!isContactOptionsVisible && pendingShareContact) {
+    if (!isCopyFieldSheetVisible && pendingShareContact) {
       const contactToShare = pendingShareContact;
       setPendingShareContact(null);
       setTimeout(() => {
         handleShare(contactToShare);
       }, 300);
     }
-  }, [isContactOptionsVisible, pendingShareContact, handleShare]);
+  }, [isCopyFieldSheetVisible, pendingShareContact, handleShare]);
+
+  // Same deferred-open need for "Save to Contacts": presentFormAsync's native
+  // form can't appear while the action sheet's own <Modal> still owns the window.
+  useEffect(() => {
+    if (!isCopyFieldSheetVisible && pendingSaveToDeviceContact) {
+      const contactToSave = pendingSaveToDeviceContact;
+      setPendingSaveToDeviceContact(null);
+      setTimeout(async () => {
+        const result = await saveToDeviceContacts(contactToSave);
+        if (result.status === 'error') {
+          toast.error('Unable to open Contacts', result.message);
+        }
+        // No success toast on the happy path — the native "add contact" screen
+        // is now on top and gives its own save confirmation.
+      }, 300);
+    }
+  }, [isCopyFieldSheetVisible, pendingSaveToDeviceContact]);
+
+  // Pop the context group in when the sheet opens; reset instantly on close so
+  // the next open always starts from the collapsed state (the Modal's own fade
+  // handles the dismissal, so no exit animation is needed here).
+  useEffect(() => {
+    if (isCopyFieldSheetVisible) {
+      Animated.spring(contextMenuAnim, {
+        toValue: 1,
+        useNativeDriver: true,
+        friction: 8,
+        tension: 90,
+      }).start();
+    } else {
+      contextMenuAnim.setValue(0);
+    }
+  }, [isCopyFieldSheetVisible, contextMenuAnim]);
 
   // Swipeable utilities
   const closeAllSwipeables = useCallback(() => {
@@ -1180,6 +1462,35 @@ export default function ContactsScreen() {
     }, 60);
   }, [isSelectionMode, toggleContactSelection]);
 
+  // Tapping "Follow-Up Active" now goes straight to the contact panel with
+  // "Book a Meeting" already available — no "Create Calendar Invite"
+  // intermediate step. This composes the two existing handlers above
+  // unchanged rather than reimplementing either: handleContactPress opens
+  // the exact same panel a card tap opens (for this exact contact, at this
+  // exact touch position), and handleCreateCalendarInvite is the existing,
+  // still premium-gated logic that makes "Book a Meeting" visible for it.
+  const handleFollowUpActivePress = useCallback(
+    (contact: Contact, displayIndex: number, touchY: number) => {
+      handleContactPress(contact, getContactKey(contact), touchY, displayIndex);
+      handleCreateCalendarInvite(contact);
+    },
+    [handleContactPress, handleCreateCalendarInvite, getContactKey],
+  );
+
+  // Measure the search bar's screen-absolute bottom edge whenever the detail
+  // panel opens, so its expanded/FULL snap position can be capped there —
+  // same measureInWindow technique handleContactPress already uses above.
+  useEffect(() => {
+    if (contactPanelVisible) {
+      const t = setTimeout(() => {
+        searchContainerRef.current?.measureInWindow((_x, y, _w, h) => {
+          setContactPanelExpandedTop(y + h);
+        });
+      }, 60);
+      return () => clearTimeout(t);
+    }
+  }, [contactPanelVisible]);
+
   // Refresh handler
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -1308,7 +1619,7 @@ export default function ContactsScreen() {
         c?.email,
         c?.company,
         c?.howWeMet,
-        formatTimestamp(c?.createdAt),
+        formatScanTime(c ?? {}).viewerLocal,
       ].map(csvEscape).join(','));
       const csv = [headers.join(','), ...lines].join('\n');
 
@@ -1331,187 +1642,6 @@ export default function ContactsScreen() {
       setIsDownloadingSpeakerCsv(false);
     }
   }, [contacts, selectedCardFilter, selectedCardFilterOption, isDownloadingSpeakerCsv, triggerUpsell, toast]);
-
-  // ============= SHARE OPTIONS =============
-  
-  const shareOptions: ShareOption[] = [
-    {
-      id: 'whatsapp',
-      name: 'WhatsApp',
-      icon: 'whatsapp',
-      color: '#25D366',
-      action: async (contact?: Contact) => {
-        try {
-          const storedUserData = await AsyncStorage.getItem('userData');
-          if (!storedUserData) {
-            toast.error('Data Error', 'User data not available');
-            return;
-          }
-          
-          const userData = JSON.parse(storedUserData);
-          
-          let message: string;
-          if (contact) {
-            message = `Contact Information:\nName: ${contact.name} ${contact.surname}\nPhone: ${formatPhoneWithCountryCode(contact.phone)}${contact.email ? `\nEmail: ${contact.email}` : ''}${contact.company ? `\nCompany: ${contact.company}` : ''}\nMet at: ${contact.howWeMet}`;
-          } else {
-            const shareUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-            message = `Check out my digital business card! ${shareUrl}`;
-          }
-          
-          await Linking.openURL(`whatsapp://send?text=${encodeURIComponent(message)}`);
-        } catch (error) {
-          toast.error('App Not Found', 'WhatsApp is not installed on your device');
-        }
-      }
-    },
-    {
-      id: 'telegram',
-      name: 'Telegram',
-      icon: 'send',
-      color: '#0088cc',
-      action: async (contact?: Contact) => {
-        try {
-          const storedUserData = await AsyncStorage.getItem('userData');
-          if (!storedUserData) {
-            toast.error('Data Error', 'User data not available');
-            return;
-          }
-          
-          const userData = JSON.parse(storedUserData);
-          
-          let message: string;
-          if (contact) {
-            message = `Contact Information:\nName: ${contact.name} ${contact.surname}\nPhone: ${formatPhoneWithCountryCode(contact.phone)}${contact.email ? `\nEmail: ${contact.email}` : ''}${contact.company ? `\nCompany: ${contact.company}` : ''}\nMet at: ${contact.howWeMet}`;
-          } else {
-            const shareUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-            message = `Check out my business card: ${shareUrl}`;
-          }
-
-          await Linking.openURL(`tg://msg?text=${encodeURIComponent(message)}`);
-        } catch (error) {
-          toast.error('App Not Found', 'Telegram is not installed on your device');
-        }
-      }
-    },
-    {
-      id: 'email',
-      name: 'Email',
-      icon: 'email',
-      color: '#EA4335',
-      action: async (contact?: Contact) => {
-        try {
-          const storedUserData = await AsyncStorage.getItem('userData');
-          if (!storedUserData) {
-            toast.error('Data Error', 'User data not available');
-            return;
-          }
-          
-          const userData = JSON.parse(storedUserData);
-          let emailUrl = '';
-          
-          if (contact) {
-            const formattedMessage = `Hello,\n\nI wanted to share this contact information with you:\n\nName: ${contact.name} ${contact.surname}\nPhone: ${formatPhoneWithCountryCode(contact.phone)}${contact.email ? `\nEmail: ${contact.email}` : ''}${contact.company ? `\nCompany: ${contact.company}` : ''}\nMet at: ${contact.howWeMet}\n\nBest regards,\n${userData.name || ''} ${userData.surname || ''}`;
-            
-            emailUrl = `mailto:?subject=${encodeURIComponent(`Contact Information - ${contact.name} ${contact.surname}`)}&body=${encodeURIComponent(formattedMessage)}`;
-          } else {
-            const shareUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-            const formattedMessage = `Hello,\n\nI'm ${userData.name || ''} ${userData.surname || ''}${userData.company ? ` from ${userData.company}` : ''}.\n\nHere's my digital business card: ${shareUrl}\n\nBest regards,\n${userData.name || ''} ${userData.surname || ''}`;
-            
-            emailUrl = `mailto:?subject=${encodeURIComponent(`Digital Business Card - ${userData.name || ''} ${userData.surname || ''}`)}&body=${encodeURIComponent(formattedMessage)}`;
-          }
-          
-          await Linking.openURL(emailUrl);
-        } catch (error) {
-          toast.error('Email Failed', 'Could not open email client');
-        }
-      }
-    },
-    {
-      id: 'linkedin',
-      name: 'LinkedIn',
-      icon: 'linkedin',
-      color: '#0077B5',
-      action: async (contact?: Contact) => {
-        try {
-          const storedUserData = await AsyncStorage.getItem('userData');
-          if (!storedUserData) {
-            toast.error('Data Error', 'User data not available');
-            return;
-          }
-          
-          const userData = JSON.parse(storedUserData);
-          let message: string;
-          let url: string;
-          
-          if (contact) {
-            message = `Contact Information:\nName: ${contact.name} ${contact.surname}\nPhone: ${formatPhoneWithCountryCode(contact.phone)}${contact.email ? `\nEmail: ${contact.email}` : ''}${contact.company ? `\nCompany: ${contact.company}` : ''}\nMet at: ${contact.howWeMet}`;
-            url = '';
-          } else {
-            const shareUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-            message = `Check out my digital business card!`;
-            url = shareUrl;
-          }
-          
-          const linkedinUrl = `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(url || '')}&summary=${encodeURIComponent(message)}`;
-          await Linking.openURL(linkedinUrl);
-        } catch (error) {
-          toast.error('LinkedIn Failed', 'Could not open LinkedIn');
-        }
-      }
-    },
-    {
-      id: 'more',
-      name: 'More',
-      icon: 'more-horiz',
-      color: '#6B7280',
-      action: async (contact?: Contact) => {
-        try {
-          const storedUserData = await AsyncStorage.getItem('userData');
-          if (!storedUserData) {
-            toast.error('Data Error', 'User data not available');
-            return;
-          }
-          
-          const userData = JSON.parse(storedUserData);
-          let message: string;
-          let url: string;
-          
-          if (contact) {
-            message = `Contact Information:\nName: ${contact.name} ${contact.surname}\nPhone: ${formatPhoneWithCountryCode(contact.phone)}${contact.email ? `\nEmail: ${contact.email}` : ''}${contact.company ? `\nCompany: ${contact.company}` : ''}\nMet at: ${contact.howWeMet}`;
-            url = '';
-          } else {
-            const shareUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-            message = `Check out my digital business card!`;
-            url = shareUrl;
-          }
-          
-          await Share.share({
-            message: url ? `${message}\n\n${url}` : message,
-            url: url || undefined,
-            title: contact ? `Contact: ${contact.name} ${contact.surname}` : 'My Digital Business Card'
-          });
-        } catch (error) {
-          toast.error('Share Failed', 'Could not open share options');
-        }
-      }
-    }
-  ];
-
-  // Handle platform selection for sharing
-  const handlePlatformSelect = useCallback(async (platform: string) => {
-    try {
-      const selectedOption = shareOptions.find(opt => opt.id === platform);
-      if (selectedOption) {
-        await selectedOption.action(selectedContact || undefined);
-      }
-      
-      setIsShareModalVisible(false);
-      setSelectedContact(null);
-    } catch (error) {
-      console.error('Error sharing:', error);
-      toast.error('Share Failed', 'Failed to share');
-    }
-  }, [selectedContact, shareOptions]);
 
   // ============= COMPUTED VALUES =============
   
@@ -1784,7 +1914,7 @@ export default function ContactsScreen() {
           isSelectionMode && styles.selectionModeActiveContainer
         ]}>
           {/* Search Bar */}
-          <View style={styles.searchContainer}>
+          <View ref={searchContainerRef} style={styles.searchContainer}>
             <MaterialIcons name="search" size={24} color={COLORS.gray} style={styles.searchIcon} />
             <TextInput
               style={styles.searchInput}
@@ -2124,7 +2254,7 @@ export default function ContactsScreen() {
                               {formatPhoneWithCountryCode(contact.phone)}
                             </Text>
                             <Text style={styles.contactDate}>
-                              {formatTimestamp(contact.createdAt)}
+                              {formatScanTime(contact).viewerLocal}
                             </Text>
                           </View>
                           {contact.followUpStatus && contact.followUpStatus !== 'cancelled' && (
@@ -2138,6 +2268,7 @@ export default function ContactsScreen() {
                                   prev.map((c) => (c === contact ? updated : c))
                                 );
                               }}
+                              onFollowUpActivePress={handleFollowUpActivePress}
                             />
                           )}
                         </View>
@@ -2175,449 +2306,254 @@ export default function ContactsScreen() {
           )}
         </View>
 
-        {/* Share Modal */}
-        <Modal
-          visible={isShareModalVisible}
-          transparent={true}
-          animationType="fade"
-          onRequestClose={() => setIsShareModalVisible(false)}
-        >
-          <View style={styles.modalOverlay}>
-            <View style={styles.modalContent}>
-              <TouchableOpacity
-                style={styles.closeButton}
-                onPress={() => setIsShareModalVisible(false)}
-              >
-                <MaterialIcons name="close" size={24} color={COLORS.black} />
-              </TouchableOpacity>
-
-              <Text style={styles.modalTitle}>Share via</Text>
-              <View style={styles.shareOptions}>
-                {shareOptions.map((option) => (
-                  <TouchableOpacity
-                    key={option.id}
-                    style={styles.shareOption}
-                    onPress={() => handlePlatformSelect(option.id)}
-                  >
-                     <View style={[styles.iconCircle, { backgroundColor: option.color }]}>
-                       {option.id === 'whatsapp' ? (
-                         <MaterialCommunityIcons name="whatsapp" size={22} color={COLORS.white} />
-                       ) : option.id === 'linkedin' ? (
-                         <MaterialCommunityIcons name="linkedin" size={22} color={COLORS.white} />
-                       ) : (
-                         <MaterialIcons name={option.icon as 'send' | 'email' | 'more-horiz'} size={22} color={COLORS.white} />
-                       )}
-                     </View>
-                    <Text style={styles.shareOptionText} numberOfLines={1}>{option.name}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            </View>
-          </View>
-        </Modal>
-
-        {/* Copy Field Action Sheet (Long-Press) */}
+        {/* Contact Action Sheet (Long-Press) — the single long-press destination
+            for both the contact list and the contact detail panel. Every row
+            below calls a handler that already exists elsewhere in this screen
+            (call/email via Linking, share via the native share sheet, save via
+            the native "add contact" form, copy via the clipboard, mark-as-
+            contacted via the same endpoint the inline badge uses, delete via
+            the existing confirm flow). Nothing here is new functionality —
+            only its presentation as one contextual, native-feeling sheet. */}
         <Modal
           visible={isCopyFieldSheetVisible}
           transparent={true}
-          animationType="none"
+          animationType="fade"
           onRequestClose={closeCopyFieldSheet}
         >
-          <TouchableOpacity
-            style={styles.modalOverlay}
-            activeOpacity={1}
-            onPress={closeCopyFieldSheet}
-          >
-            <TouchableOpacity
-              style={styles.modalContent}
-              activeOpacity={1}
-              onPress={() => null}
+          {/* Blurred, dimmed Contacts screen behind — so the selected contact and
+              its actions read as brought forward, iOS context-menu style. The
+              dim background is also the graceful fallback wherever native blur is
+              weak (e.g. Android), so the backdrop is never fully transparent. */}
+          <BlurView intensity={24} tint="dark" style={StyleSheet.absoluteFill} />
+          <Pressable style={styles.contextBackdrop} onPress={closeCopyFieldSheet}>
+            <Animated.View
+              style={[
+                styles.contextGroup,
+                {
+                  opacity: contextMenuAnim,
+                  transform: [
+                    { scale: contextMenuAnim.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) },
+                  ],
+                },
+              ]}
+              pointerEvents="box-none"
             >
-              <TouchableOpacity
-                style={styles.closeButton}
-                onPress={closeCopyFieldSheet}
-              >
-                <MaterialIcons name="close" size={24} color={COLORS.black} />
-              </TouchableOpacity>
+              {selectedContactForCopy && (() => {
+                const c = selectedContactForCopy;
+                const fullName = `${c.name || ''} ${c.surname || ''}`.trim();
+                const dial = String(c.phone || '').replace(/[^0-9+]/g, '');
 
-              <Text style={styles.modalTitle}>Copy to clipboard</Text>
+                type Row = {
+                  key: string;
+                  icon: keyof typeof MaterialIcons.glyphMap;
+                  label: string;
+                  onPress: () => void;
+                  // Same "Premium" pill used elsewhere (see EditCard.tsx's alt-number
+                  // toggle) — shown on the row itself so free users see the gate
+                  // before tapping, not after.
+                  locked?: boolean;
+                };
+                type Section = {
+                  title: string;
+                  rows: Row[];
+                  // Optional tappable label rendered to the right of the section
+                  // title — used by "Copy" for "Copy all".
+                  headerAction?: { label: string; onPress: () => void };
+                };
 
-              {selectedContactForCopy && (
-                <View style={styles.copySheetList}>
-                  <TouchableOpacity
-                    style={styles.copySheetRow}
-                    onPress={() => copyContactField(selectedContactForCopy, 'phone')}
-                  >
-                    <Text style={styles.copySheetRowText}>Phone Number</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.copySheetRow}
-                    onPress={() => copyContactField(selectedContactForCopy, 'nameShort')}
-                  >
-                    <Text style={styles.copySheetRowText}>Name (short/display name)</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.copySheetRow}
-                    onPress={() => copyContactField(selectedContactForCopy, 'email')}
-                  >
-                    <Text style={styles.copySheetRowText}>Email</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.copySheetRow}
-                    onPress={() => copyContactField(selectedContactForCopy, 'metAt')}
-                  >
-                    <Text style={styles.copySheetRowText}>Met At (location/place)</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.copySheetRow}
-                    onPress={() => copyContactField(selectedContactForCopy, 'dateMet')}
-                  >
-                    <Text style={styles.copySheetRowText}>Date Met</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.copySheetRow}
-                    onPress={() => copyContactField(selectedContactForCopy, 'fullName')}
-                  >
-                    <Text style={styles.copySheetRowText}>Full Name</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.copySheetRow, styles.copySheetCancelRow]}
-                    onPress={closeCopyFieldSheet}
-                  >
-                    <Text style={[styles.copySheetRowText, styles.copySheetCancelText]}>Cancel</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-            </TouchableOpacity>
-          </TouchableOpacity>
-        </Modal>
-
-        {/* Contact Options Modal */}
-        <Modal
-          visible={isContactOptionsVisible}
-          transparent={true}
-          animationType="fade"
-          onRequestClose={() => {
-            console.log('📱 Contact options modal close requested');
-            setIsContactOptionsVisible(false);
-            setSelectedContactForOptions(null);
-          }}
-        >
-          <View style={styles.modalOverlay}>
-            <View style={styles.modalContent}>
-              <TouchableOpacity
-                style={styles.closeButton}
-                onPress={() => {
-                  setIsContactOptionsVisible(false);
-                  setSelectedContactForOptions(null);
-                }}
-              >
-                <MaterialIcons name="close" size={24} color={COLORS.black} />
-              </TouchableOpacity>
-
-              {selectedContactForOptions && (
-                <>
-                  <View style={styles.selectedContactHeader}>
-                    <View style={styles.modalContactImageContainer}>
-                      <LazyContactImage 
-                        contact={selectedContactForOptions}
-                        style={styles.modalContactImage}
-                      />
-                    </View>
-                    <Pressable
-                      onPressIn={() => setPressedCopyRowId('heading_full_name')}
-                      onPressOut={() => setPressedCopyRowId(null)}
-                      onLongPress={() => {
-                        const fullName = `${selectedContactForOptions.name || ''} ${selectedContactForOptions.surname || ''}`.trim();
-                        copyToClipboard('Full name', fullName);
-                        setTimeout(() => setPressedCopyRowId(null), 150);
-                      }}
-                      delayLongPress={200}
-                      style={[
-                        pressedCopyRowId === 'heading_full_name' && styles.copyRowActive,
-                        styles.copyHeadingPressable,
-                      ]}
-                    >
-                      <Text style={styles.modalContactName}>
-                        {selectedContactForOptions.name} {selectedContactForOptions.surname}
-                      </Text>
-                    </Pressable>
-                      {selectedContactForOptions.isXsCardUser && (
-                        <View style={styles.xsCardUserBadge}>
-                          <MaterialIcons name="verified" size={16} color={COLORS.primary} />
-                          <Text style={styles.xsCardUserText}>XS Card User</Text>
-                        </View>
-                      )}
-                  </View>
-
-                  {/* Contact Information Section */}
-                  <View style={styles.contactInfoSection}>
-                    <Pressable
-                      onPressIn={() => setPressedCopyRowId('row_name_short')}
-                      onPressOut={() => setPressedCopyRowId(null)}
-                      onLongPress={() => {
-                        copyToClipboard('Name', String(selectedContactForOptions.name || '').trim());
-                        setTimeout(() => setPressedCopyRowId(null), 150);
-                      }}
-                      delayLongPress={200}
-                      style={[
-                        styles.contactInfoRow,
-                        pressedCopyRowId === 'row_name_short' && styles.copyRowActive,
-                      ]}
-                    >
-                      <MaterialIcons name="person" size={20} color="#1B2B5B" style={styles.contactInfoIcon} />
-                      <Text style={styles.contactInfoText}>{String(selectedContactForOptions.name || '').trim()}</Text>
-                    </Pressable>
-
-                    <Pressable
-                      onPressIn={() => setPressedCopyRowId('row_phone')}
-                      onPressOut={() => setPressedCopyRowId(null)}
-                      onPress={() => {
-                        const display = formatPhoneWithCountryCode(selectedContactForOptions.phone || '');
-                        const dialNumber = String(selectedContactForOptions.phone || '').replace(/[^0-9+]/g, '');
-                        if (!dialNumber) return;
-                        Alert.alert(
-                          'Call contact',
-                          `Call ${display}?`,
-                          [
-                            { text: 'Cancel', style: 'cancel' },
-                            {
-                              text: 'Call',
-                              onPress: () => {
-                                Linking.openURL(`tel:${dialNumber}`).catch(() =>
-                                  Alert.alert('Unable to call', 'No phone app is available to place this call.')
-                                );
-                              },
-                            },
-                          ],
-                        );
-                      }}
-                      onLongPress={() => {
-                        copyToClipboard('Phone number', formatPhoneWithCountryCode(selectedContactForOptions.phone || ''));
-                        setTimeout(() => setPressedCopyRowId(null), 150);
-                      }}
-                      delayLongPress={200}
-                      style={[
-                        styles.contactInfoRow,
-                        pressedCopyRowId === 'row_phone' && styles.copyRowActive,
-                      ]}
-                    >
-                      <MaterialIcons name="phone" size={20} color="#1B2B5B" style={styles.contactInfoIcon} />
-                      <Text style={styles.contactInfoText}>{formatPhoneWithCountryCode(selectedContactForOptions.phone)}</Text>
-                    </Pressable>
-                    
-                    {selectedContactForOptions.email && (
-                      <Pressable
-                        onPressIn={() => setPressedCopyRowId('row_email')}
-                        onPressOut={() => setPressedCopyRowId(null)}
-                        onPress={() => {
-                          const emailAddress = String(selectedContactForOptions.email || '').trim();
-                          if (!emailAddress) return;
-                          Alert.alert(
-                            'Email contact',
-                            `Send an email to ${emailAddress}?`,
-                            [
-                              { text: 'Cancel', style: 'cancel' },
-                              {
-                                text: 'Email',
-                                onPress: () => {
-                                  Linking.openURL(`mailto:${emailAddress}`).catch(() =>
-                                    Alert.alert('Unable to email', 'No email app is available on this device.')
-                                  );
-                                },
-                              },
-                            ],
-                          );
-                        }}
-                        onLongPress={() => {
-                          copyToClipboard('Email', String(selectedContactForOptions.email || '').trim());
-                          setTimeout(() => setPressedCopyRowId(null), 150);
-                        }}
-                        delayLongPress={200}
-                        style={[
-                          styles.contactInfoRow,
-                          pressedCopyRowId === 'row_email' && styles.copyRowActive,
-                        ]}
-                      >
-                        <MaterialIcons name="email" size={20} color="#1B2B5B" style={styles.contactInfoIcon} />
-                        <Text style={styles.contactInfoText}>{selectedContactForOptions.email}</Text>
-                      </Pressable>
-                    )}
-                    
-                    {selectedContactForOptions.company && (
-                      <Pressable
-                        onPressIn={() => setPressedCopyRowId('row_company')}
-                        onPressOut={() => setPressedCopyRowId(null)}
-                        onLongPress={() => {
-                          copyToClipboard('Company', String(selectedContactForOptions.company || '').trim());
-                          setTimeout(() => setPressedCopyRowId(null), 150);
-                        }}
-                        delayLongPress={200}
-                        style={[
-                          styles.contactInfoRow,
-                          pressedCopyRowId === 'row_company' && styles.copyRowActive,
-                        ]}
-                      >
-                        <MaterialIcons name="business" size={20} color="#1B2B5B" style={styles.contactInfoIcon} />
-                        <Text style={styles.contactInfoText}>{selectedContactForOptions.company}</Text>
-                      </Pressable>
-                    )}
-                    
-                    <Pressable
-                      onPressIn={() => setPressedCopyRowId('row_met_at')}
-                      onPressOut={() => setPressedCopyRowId(null)}
-                      onLongPress={() => {
-                        copyToClipboard('Met at', String(selectedContactForOptions.howWeMet || '').trim());
-                        setTimeout(() => setPressedCopyRowId(null), 150);
-                      }}
-                      delayLongPress={200}
-                      style={[
-                        styles.contactInfoRow,
-                        pressedCopyRowId === 'row_met_at' && styles.copyRowActive,
-                      ]}
-                    >
-                      <MaterialIcons name="place" size={20} color="#1B2B5B" style={styles.contactInfoIcon} />
-                      <Text style={styles.contactInfoText}>Met at: {selectedContactForOptions.howWeMet}</Text>
-                    </Pressable>
-
-                    <Pressable
-                      onPressIn={() => setPressedCopyRowId('row_date_met')}
-                      onPressOut={() => setPressedCopyRowId(null)}
-                      onLongPress={() => {
-                        copyToClipboard('Date met', formatTimestamp(selectedContactForOptions.createdAt));
-                        setTimeout(() => setPressedCopyRowId(null), 150);
-                      }}
-                      delayLongPress={200}
-                      style={[
-                        styles.contactInfoRow,
-                        pressedCopyRowId === 'row_date_met' && styles.copyRowActive,
-                      ]}
-                    >
-                      <MaterialIcons name="event" size={20} color="#1B2B5B" style={styles.contactInfoIcon} />
-                      <Text style={styles.contactInfoText}>{formatTimestamp(selectedContactForOptions.createdAt)}</Text>
-                    </Pressable>
-
-                    {hasContactLocation(selectedContactForOptions.location) && (
-                      <View>
-                        <View style={styles.contactInfoRow}>
-                          <MaterialCommunityIcons name="map-marker" size={20} color={COLORS.primary} style={styles.contactInfoIcon} />
-                          <Text style={styles.contactInfoText}>
-                            {getContactLocationLabel(selectedContactForOptions.location) ||
-                              selectedContactForOptions.location.formattedAddress ||
-                              'Location available'}
-                          </Text>
-                        </View>
-
-                        {!!selectedContactForOptions.location.formattedAddress &&
-                          getContactLocationLabel(selectedContactForOptions.location) !==
-                            selectedContactForOptions.location.formattedAddress && (
-                            <Text style={styles.contactLocationDetailText}>
-                              {selectedContactForOptions.location.formattedAddress}
-                            </Text>
-                          )}
-
-                        {(() => {
-                          const capturedAt =
-                            selectedContactForOptions.location.capturedAt ||
-                            selectedContactForOptions.locationCapturedAt;
-                          if (!capturedAt) return null;
-                          const d = new Date(capturedAt);
-                          if (isNaN(d.getTime())) return null;
-                          const formatted = d.toLocaleDateString('en-GB', {
-                            weekday: 'long',
-                            day: 'numeric',
-                            month: 'long',
-                            year: 'numeric',
+                const sections: Section[] = [
+                  {
+                    title: 'Communication',
+                    rows: [
+                      !!dial && {
+                        key: 'call', icon: 'call' as const, label: 'Call',
+                        onPress: () => {
+                          closeCopyFieldSheet();
+                          Linking.openURL(`tel:${dial}`).catch(() =>
+                            Alert.alert('Unable to call', 'No phone app available on this device.'));
+                        },
+                      },
+                      !!dial && {
+                        key: 'message', icon: 'sms' as const, label: 'Message',
+                        onPress: () => {
+                          closeCopyFieldSheet();
+                          Linking.openURL(`sms:${dial}`).catch(() =>
+                            Alert.alert('Unable to message', 'No messaging app available on this device.'));
+                        },
+                      },
+                      !!c.email && {
+                        key: 'email', icon: 'email' as const, label: 'Email',
+                        onPress: () => {
+                          closeCopyFieldSheet();
+                          Linking.openURL(`mailto:${c.email}`).catch(() =>
+                            Alert.alert('Unable to email', 'No email app available on this device.'));
+                        },
+                      },
+                    ].filter(Boolean) as Row[],
+                  },
+                  {
+                    title: 'XS Card',
+                    rows: [
+                      {
+                        key: 'share', icon: 'share' as const, label: 'Share Contact',
+                        // Deferred: iOS can't show its share sheet while this
+                        // Modal is still on screen — see the effect above.
+                        onPress: () => { closeCopyFieldSheet(); setPendingShareContact(c); },
+                      },
+                      {
+                        key: 'saveToDevice', icon: 'contact-page' as const, label: 'Save to Contacts',
+                        onPress: () => { closeCopyFieldSheet(); setPendingSaveToDeviceContact(c); },
+                      },
+                      hasContactLocation(c.location) && {
+                        key: 'viewLocation', icon: 'place' as const, label: 'View Location',
+                        onPress: () => { closeCopyFieldSheet(); openContactLocationInMaps(c.location!); },
+                      },
+                    ].filter(Boolean) as Row[],
+                  },
+                  {
+                    title: 'Productivity',
+                    rows: [
+                      c.followUpStatus === 'active' && {
+                        key: 'markContacted', icon: 'check-circle' as const, label: 'Mark as Contacted',
+                        onPress: () => { closeCopyFieldSheet(); handleMarkAsContacted(c); },
+                      },
+                      {
+                        key: 'bookMeeting', icon: 'event' as const, label: 'Book a Meeting',
+                        // Visible to everyone; free users just see the same "Premium"
+                        // pill EditCard.tsx uses for its own gated toggle. Never hide
+                        // the row — only mark it, per the existing app-wide pattern.
+                        locked: !isLoadingUserStatus && !isPremium,
+                        // Calendar is a premium feature reached through AdminDashboard's
+                        // own tab navigator — same route, same upsell copy, and the
+                        // same untyped navigate() SideMenu already uses to reach it.
+                        onPress: () => {
+                          closeCopyFieldSheet();
+                          if (triggerUpsell({
+                            featureName: 'Calendar',
+                            description: 'The Calendar gives you full control over your event schedule. Upgrade to Premium to unlock it.',
+                            icon: 'calendar-clock',
+                            bodyText: 'Never miss an event. You have contacts ready to create an appointment and send a real invite.',
+                          })) return;
+                          // Carry this contact along so Calendar can preselect it as the
+                          // meeting attendee instead of making the user pick it again.
+                          (navigation as any).navigate('AdminDashboard', {
+                            screen: 'Calendar',
+                            params: { presetContact: c },
                           });
-                          return (
-                            <Text style={styles.contactLocationDetailText}>
-                              Met on {formatted}
-                            </Text>
-                          );
-                        })()}
+                        },
+                      },
+                    ].filter(Boolean) as Row[],
+                  },
+                  {
+                    title: 'Copy',
+                    headerAction: { label: 'Copy all', onPress: () => copyAllContactInfo(c) },
+                    rows: COPY_FIELDS.map(({ field, icon, label }) => ({
+                      key: field, icon, label,
+                      onPress: () => copyContactField(c, field),
+                    })),
+                  },
+                ].filter((s) => s.rows.length > 0);
 
-                        <TouchableOpacity
-                          style={styles.viewOnMapsButton}
-                          onPress={() => openContactLocationInMaps(selectedContactForOptions.location!)}
-                          activeOpacity={0.85}
-                        >
-                          <MaterialCommunityIcons name="google-maps" size={18} color={COLORS.white} style={{ marginRight: 8 }} />
-                          <Text style={styles.viewOnMapsButtonText}>View on Google Maps</Text>
-                        </TouchableOpacity>
-
-                        <Text style={styles.locationDisclaimer}>
-                          Location captured when contact scanned your card
-                        </Text>
+                return (
+                  <>
+                    {/* The selected contact, isolated and lifted forward — its
+                        existing avatar component on an elevated card. This is the
+                        temporary long-press presentation only; it does not change
+                        how the contact renders in the list. */}
+                    <View style={styles.contextCard}>
+                      <View style={styles.contextCardAvatarWrap}>
+                        <LazyContactImage contact={c} style={styles.contextCardAvatar} />
                       </View>
-                    )}
+                      <View style={styles.contextCardText}>
+                        <Text style={styles.contextCardName} numberOfLines={1}>
+                          {fullName || 'Contact'}
+                        </Text>
+                        {!!c.company && (
+                          <Text style={styles.contextCardSubtitle} numberOfLines={1}>
+                            {c.company}
+                          </Text>
+                        )}
+                        {c.isXsCardUser && (
+                          <View style={styles.actionSheetBadge}>
+                            <MaterialIcons name="verified" size={13} color={COLORS.primary} />
+                            <Text style={styles.actionSheetBadgeText}>XS Card User</Text>
+                          </View>
+                        )}
+                      </View>
+                    </View>
 
-                  </View>
-
-                  <View style={styles.contactActionButtons}>
-                    <TouchableOpacity
-                      style={[styles.actionButton, { backgroundColor: '#4CAF50' }]}
-                      onPress={() => {
-                        handleExportContact(selectedContactForOptions);
-                        setIsContactOptionsVisible(false);
-                        setSelectedContactForOptions(null);
-                      }}
+                    {/* The action menu — a separate rounded surface below the
+                        isolated contact. Its own Pressable swallows taps so
+                        touching inside the menu never dismisses via the backdrop. */}
+                    <Pressable style={styles.contextMenu} onPress={() => {}}>
+                    {/* Fixed max height — scrolls internally once actions exceed
+                        it, rather than letting the menu grow to fill the screen. */}
+                    <ScrollView
+                      style={styles.actionSheetScroll}
+                      showsVerticalScrollIndicator={true}
+                      bounces={false}
                     >
-                      <MaterialIcons name="person-add" size={24} color={COLORS.white} />
-                      <Text style={styles.actionButtonText}>Add to Phone</Text>
-                    </TouchableOpacity>
+                      {sections.map((section) => (
+                        <View key={section.title} style={styles.actionSheetSection}>
+                          <View style={styles.actionSheetSectionHeaderRow}>
+                            <Text style={styles.actionSheetSectionTitle}>{section.title}</Text>
+                            {section.headerAction && (
+                              <TouchableOpacity
+                                onPress={section.headerAction.onPress}
+                                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                              >
+                                <Text style={styles.actionSheetSectionHeaderAction}>
+                                  {section.headerAction.label}
+                                </Text>
+                              </TouchableOpacity>
+                            )}
+                          </View>
+                          {section.rows.map((row) => (
+                            <TouchableOpacity
+                              key={row.key}
+                              style={styles.copySheetRow}
+                              onPress={row.onPress}
+                              activeOpacity={0.7}
+                            >
+                              <View style={styles.copySheetIconCircle}>
+                                <MaterialIcons name={row.icon} size={19} color={COLORS.primary} />
+                              </View>
+                              <Text style={styles.actionSheetRowLabel} numberOfLines={1}>{row.label}</Text>
+                              {row.locked && (
+                                <View style={styles.premiumBadge}>
+                                  <MaterialIcons name="lock" size={11} color={COLORS.white} />
+                                  <Text style={styles.premiumBadgeText}>Premium</Text>
+                                </View>
+                              )}
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      ))}
 
-                      <TouchableOpacity
-                        style={[styles.actionButton, { backgroundColor: '#2196F3' }]}
-                        onPress={() => {
-                          console.log('🔥 SHARE BUTTON PRESSED!');
-                          console.log('🔥 selectedContactForOptions:', selectedContactForOptions ? `${selectedContactForOptions.name} ${selectedContactForOptions.surname}` : 'null');
-                          console.log('🔥 Current isContactOptionsVisible:', isContactOptionsVisible);
-                          console.log('🔥 Current isShareModalVisible:', isShareModalVisible);
-                          
-                          // Capture the contact before clearing state
-                          const contactToShare = selectedContactForOptions;
-                          console.log('🔥 Captured contactToShare:', contactToShare ? `${contactToShare.name} ${contactToShare.surname}` : 'null');
-                          
-                          // Set the pending share contact (this will trigger the useEffect when modal closes)
-                          console.log('🔥 Setting pending share contact');
-                          setPendingShareContact(contactToShare);
-                          
-                          // Close contact options modal
-                          console.log('🔥 Closing contact options modal...');
-                          setIsContactOptionsVisible(false);
-                          setSelectedContactForOptions(null);
-                          console.log('🔥 Contact options modal closed, waiting for useEffect to trigger share');
-                        }}
-                      >
-                      <MaterialIcons name="share" size={24} color={COLORS.white} />
-                      <Text style={styles.actionButtonText}>Share Contact</Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[styles.actionButton, { backgroundColor: '#FF0000' }]}
-                      onPress={() => {
-                        setIsContactOptionsVisible(false);
-                        setSelectedContactForOptions(null);
-                        if (selectedContactForOptions) {
-                          handleDeleteContact(selectedContactForOptions);
-                        }
-                      }}
-                    >
-                      <MaterialIcons name="delete" size={24} color={COLORS.white} />
-                      <Text style={styles.actionButtonText}>Delete Contact</Text>
-                    </TouchableOpacity>
-                  </View>
-                </>
-              )}
-            </View>
-          </View>
+                      {/* Destructive — separated from normal actions by spacing
+                          and colour, matching the existing delete-confirmation
+                          flow (unchanged) rather than a new one. */}
+                      <View style={styles.actionSheetSection}>
+                        <TouchableOpacity
+                          style={styles.actionSheetDestructiveRow}
+                          onPress={() => { closeCopyFieldSheet(); handleDeleteContact(c); }}
+                          activeOpacity={0.7}
+                        >
+                          <View style={styles.actionSheetDestructiveIconCircle}>
+                            <MaterialIcons name="delete" size={19} color={COLORS.error} />
+                          </View>
+                          <Text style={styles.actionSheetDestructiveLabel}>Delete Contact</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </ScrollView>
+                    </Pressable>
+                  </>
+                );
+              })()}
+            </Animated.View>
+          </Pressable>
         </Modal>
+
 
         {/* Manual add-contact uses a top-docked draggable panel (AddContactPanel),
             rendered below alongside the contact detail panel. */}
@@ -2816,12 +2752,19 @@ export default function ContactsScreen() {
           initialIndex={contactPanelIndex}
           visible={contactPanelVisible}
           dockedTop={contactPanelDockedTop}
+          expandedTop={contactPanelExpandedTop}
           onClose={() => setContactPanelVisible(false)}
           onIndexChange={(index) => {
             setContactPanelIndex(index);
             const next = filteredContacts[index];
             if (next) setContactPanelContact(next);
           }}
+          // Reuses the list's copy sheet — same popup, same behaviour. The panel
+          // types its items as ContactPanelData, but the array handed to it here
+          // is `filteredContacts`, so each item is a full Contact.
+          onLongPressCopy={(c) => openCopyFieldSheet(c as Contact)}
+          calendarInviteContactKeys={calendarInviteContacts}
+          onBookMeeting={(c) => handleBookMeeting(c as Contact)}
         />
       )}
 
@@ -3281,18 +3224,6 @@ const styles = StyleSheet.create({
     color: COLORS.gray,
     textAlign: 'center',
   },
-  contactEmail: {
-    fontSize: 14,
-    color: COLORS.black,
-    marginBottom: 4,
-    textAlign: 'center',
-  },
-  contactHowWeMet: {
-    fontSize: 13,
-    color: COLORS.gray,
-    marginBottom: 2,
-    textAlign: 'center',
-  },
   contactDate: {
     fontSize: 12,
     color: COLORS.gray + '99',
@@ -3300,51 +3231,7 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   // Geolocation — list row
-  contactLocationRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 4,
-  },
-  contactLocationIcon: {
-    marginRight: 4,
-  },
-  contactLocationText: {
-    flex: 1,
-    fontSize: 12,
-    color: COLORS.gray,
-  },
   // Geolocation — detail modal
-  contactLocationDetailText: {
-    fontSize: 13,
-    color: COLORS.gray,
-    marginLeft: 32,
-    marginTop: 2,
-    lineHeight: 18,
-  },
-  viewOnMapsButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: COLORS.primary,
-    borderRadius: 10,
-    paddingVertical: 10,
-    paddingHorizontal: 16,
-    marginTop: 10,
-    marginLeft: 32,
-    alignSelf: 'flex-start',
-  },
-  viewOnMapsButtonText: {
-    color: COLORS.white,
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  locationDisclaimer: {
-    fontSize: 10,
-    color: COLORS.gray,
-    marginLeft: 32,
-    marginTop: 8,
-    fontStyle: 'italic',
-  },
   deleteAction: {
     backgroundColor: '#FF0000',
     justifyContent: 'center',
@@ -3412,129 +3299,10 @@ const styles = StyleSheet.create({
     elevation: 20,
     zIndex: 1001,
   },
-  closeButton: {
-    position: 'absolute',
-    top: 10,
-    right: 10,
-  },
   modalTitle: {
     fontSize: 18,
     fontWeight: 'bold',
     marginBottom: 20,
-  },
-  shareOptions: {
-    flexDirection: 'row',
-    justifyContent: 'space-evenly',
-    width: '100%',
-    paddingHorizontal: 5,
-  },
-  shareOption: {
-    alignItems: 'center',
-    padding: 4,
-    flex: 1,
-    maxWidth: 60,
-  },
-  shareOptionText: {
-    fontSize: 10,
-    color: COLORS.black,
-    marginTop: 4,
-    textAlign: 'center',
-    fontWeight: '500',
-  },
-  iconCircle: {
-    width: 45,
-    height: 45,
-    borderRadius: 22.5,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  selectedContactHeader: {
-    alignItems: 'center',
-    marginBottom: 24,
-    paddingTop: 12,
-  },
-  modalContactImageContainer: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    marginBottom: 12,
-  },
-  xsCardUserBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: `${COLORS.primary}80`,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
-    marginTop: 8,
-  },
-  xsCardUserText: {
-    fontSize: 12,
-    color: '#FFFFFF',
-    fontWeight: '600',
-    marginLeft: 4,
-  },
-  modalContactImage: {
-    width: '100%',
-    height: '100%',
-    borderRadius: 30,
-  },
-  modalContactName: {
-    fontSize: 28,
-    fontWeight: '700',
-    color: COLORS.black,
-    marginBottom: 8,
-    textAlign: 'center',
-    fontFamily: '-apple-system',
-  },
-  contactInfoSection: {
-    width: '100%',
-    marginBottom: 24,
-    paddingHorizontal: 8,
-  },
-  contactInfoRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 15,
-    paddingHorizontal: 8,
-  },
-  contactInfoIcon: {
-    marginRight: 15,
-    width: 24,
-    textAlign: 'center',
-  },
-  contactInfoText: {
-    fontSize: 16,
-    color: COLORS.black,
-    fontWeight: '500',
-    flex: 1,
-    fontFamily: '-apple-system',
-  },
-  contactActionButtons: {
-    flexDirection: 'column',
-    width: '100%',
-    marginTop: 20,
-    gap: 12,
-  },
-  actionButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 16,
-    borderRadius: 25,
-    width: '100%',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    elevation: 3,
-  },
-  actionButtonText: {
-    color: COLORS.white,
-    fontSize: 16,
-    fontWeight: '600',
-    marginLeft: 8,
-    textAlign: 'center',
   },
   modalMessage: {
     fontSize: 16,
@@ -3561,39 +3329,6 @@ const styles = StyleSheet.create({
   cancelButtonText: {
     color: COLORS.white,
     fontWeight: 'bold',
-  },
-  copyRowActive: {
-    backgroundColor: 'rgba(27, 43, 91, 0.08)',
-    borderRadius: 12,
-  },
-  copyHeadingPressable: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-  copySheetList: {
-    marginTop: 8,
-    width: '100%',
-    gap: 10,
-  },
-  copySheetRow: {
-    backgroundColor: '#F7F7F7',
-    borderRadius: 12,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-    width: '100%',
-  },
-  copySheetRowText: {
-    color: COLORS.black,
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  copySheetCancelRow: {
-    backgroundColor: 'transparent',
-    borderWidth: 1,
-    borderColor: '#E6E6E6',
-  },
-  copySheetCancelText: {
-    textAlign: 'center',
   },
   upsellOverlay: {
     flex: 1,
@@ -3719,6 +3454,199 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.primary,
     borderColor: COLORS.primary,
   },
+  // ---- Long-press context menu -------------------------------------------
+  // A deliberately different presentation from a centred modal: the Contacts
+  // screen blurs behind (BlurView), the selected contact is lifted onto its
+  // own elevated card, and the action menu sits just beneath it — the native
+  // iOS long-press / contextual-menu hierarchy.
+  contextBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    // Dim over the blur — also the graceful fallback where native blur is weak.
+    backgroundColor: 'rgba(0, 0, 0, 0.28)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+  },
+  // Animated group that pops in: the isolated contact card + the menu.
+  contextGroup: {
+    width: '100%',
+    maxWidth: 400,
+    alignSelf: 'center',
+  },
+  // The selected contact, isolated and brought forward on its own card.
+  contextCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.white,
+    borderRadius: 18,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    marginBottom: 12,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.22,
+    shadowRadius: 28,
+    elevation: 16,
+  },
+  contextCardAvatarWrap: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    overflow: 'hidden',
+    marginRight: 14,
+  },
+  contextCardAvatar: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 26,
+  },
+  contextCardText: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'flex-start',
+  },
+  contextCardName: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: COLORS.black,
+  },
+  contextCardSubtitle: {
+    fontSize: 14,
+    color: COLORS.gray,
+    marginTop: 2,
+  },
+  // The action menu surface, beneath the isolated contact.
+  contextMenu: {
+    backgroundColor: COLORS.white,
+    borderRadius: 20,
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 8,
+    maxHeight: Dimensions.get('window').height * 0.52,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.22,
+    shadowRadius: 28,
+    elevation: 16,
+  },
+  actionSheetBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: COLORS.primaryLight,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+    marginTop: 6,
+  },
+  actionSheetBadgeText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: COLORS.primary,
+  },
+  // The scrollable region. Height is capped by actionSheetContent's maxHeight
+  // minus the fixed header/footer around it, so this is what actually scrolls.
+  actionSheetScroll: {
+    flexGrow: 0,
+  },
+  actionSheetSection: {
+    marginBottom: 14,
+  },
+  // Row wrapper for the section title + its optional right-hand header action
+  // (e.g. "Copy all"). Carries the spacing the title used to hold on its own.
+  actionSheetSectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+    marginLeft: 2,
+    marginRight: 2,
+  },
+  actionSheetSectionTitle: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: COLORS.gray,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  // "Copy all" — reads as an action, not a label: same primary tint used for
+  // the "XS Card User" badge text elsewhere in this sheet.
+  actionSheetSectionHeaderAction: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.primary,
+  },
+  copySheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    backgroundColor: COLORS.white,
+    borderWidth: 1,
+    borderColor: COLORS.gray + '15',
+    marginBottom: 8,
+  },
+  // 38px tinted circle — the same device the app uses for its action icons.
+  copySheetIconCircle: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: COLORS.primaryLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  actionSheetRowLabel: {
+    flex: 1,
+    fontSize: 14.5,
+    fontWeight: '600',
+    color: COLORS.black,
+  },
+  // Same pill used for every other locked feature in the app (see the alt-number
+  // toggle in EditCard.tsx) — not a new premium visual language, the existing one.
+  premiumBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.primary,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+    marginLeft: 8,
+    gap: 4,
+  },
+  premiumBadgeText: {
+    color: COLORS.white,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  // Destructive — same row shape as every other action, but red, and always
+  // the last section before Cancel so it never sits among routine actions.
+  actionSheetDestructiveRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    backgroundColor: COLORS.errorLight,
+    marginBottom: 8,
+  },
+  actionSheetDestructiveIconCircle: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: COLORS.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  actionSheetDestructiveLabel: {
+    flex: 1,
+    fontSize: 14.5,
+    fontWeight: '600',
+    color: COLORS.error,
+  },
+
   upsellDontShowLabel: {
     fontSize: 12,
     color: COLORS.gray,

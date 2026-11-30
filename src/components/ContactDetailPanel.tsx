@@ -26,6 +26,7 @@ import {
   StyleSheet,
   Linking,
   Alert,
+  ActivityIndicator,
   NativeSyntheticEvent,
   NativeScrollEvent,
 } from 'react-native';
@@ -37,7 +38,8 @@ import DraggablePreviewPanel, {
   DraggablePreviewPanelRef,
   SnapPosition,
 } from './cards/DraggablePreviewPanel';
-import { formatTimestamp } from '../utils/dateFormatter';
+import { formatScanTime } from '../utils/dateFormatter';
+import { saveToDeviceContacts } from '../utils/saveToDeviceContacts';
 
 export interface ContactPanelData {
   id?: string;
@@ -48,6 +50,10 @@ export interface ContactPanelData {
   company?: string;
   howWeMet?: string;
   createdAt: string | any;
+  /** Absolute capture instant + originating zone; see contactSerializer. */
+  createdAtISO?: string | null;
+  createdAtMs?: number | null;
+  scanTimeZone?: string | null;
   isXsCardUser?: boolean;
   profileImageUrl?: string;
   profileImageUrls?: {
@@ -56,7 +62,13 @@ export interface ContactPanelData {
     large?: string;
     original?: string;
   };
+  /** Follow-up campaign status — present on contacts received via QR scan. */
+  followUpStatus?: 'active' | 'contacted' | 'not_interested' | 'completed' | 'cancelled';
 }
+
+/** Stable key for matching a contact across data sources. */
+const getContactKey = (c: { name: string; phone: string }): string =>
+  `${c.name}::${c.phone}`;
 
 interface ContactDetailPanelProps {
   /** Full list the panel scrolls through — the tapped contact plus its neighbors. */
@@ -68,12 +80,37 @@ interface ContactDetailPanelProps {
   onClose: () => void;
   /** Fired when scrolling settles on a different contact than the one passed in. */
   onIndexChange?: (index: number) => void;
+  /**
+   * Long-press on any copyable field. Wired to the screen's existing
+   * copy-to-clipboard sheet so the interaction is identical to long-pressing a
+   * contact in the list — one implementation, not two.
+   */
+  onLongPressCopy?: (contact: ContactPanelData) => void;
+  /**
+   * Screen-absolute Y (window coordinates, e.g. from measureInWindow) of the
+   * lowest point the panel's expanded/FULL position must stop above — the
+   * search bar's bottom edge. Optional: omitted or 0 falls back to true-top
+   * expansion, so nothing breaks before the parent's first measurement lands.
+   */
+  expandedTop?: number;
+  /**
+   * Set of contact keys (name::phone) for which the user activated a calendar
+   * invite this session. When a contact's key is in this set, "Book a Meeting"
+   * appears above the profile image in the contact card.
+   */
+  calendarInviteContactKeys?: Set<string>;
+  /** Called when the user taps "Book a Meeting" inside the contact card. */
+  onBookMeeting?: (contact: ContactPanelData) => void;
 }
 
 // How much of the next contact's card peeks in beneath the focused one — a
 // subtle hint that the panel is scrollable, not a second fully-readable card.
 const PEEK_HEIGHT = 72;
 const MIN_CARD_HEIGHT = 360;
+// How much of the panel's TOP (close row + avatar + name) stays visible at
+// the new partially-collapsed snap state — tall enough to clearly read as
+// "the modal is still open, just tucked down," per the sticky-sheet spec.
+const PANEL_PEEK_VISIBLE_HEIGHT = 190;
 
 const formatPhone = (phone: string): string => {
   if (!phone) return '';
@@ -84,8 +121,26 @@ const formatPhone = (phone: string): string => {
   return clean;
 };
 
-function ContactCard({ contact }: { contact: ContactPanelData }) {
+function ContactCard({
+  contact,
+  onLongPressCopy,
+  showBookMeeting,
+  onBookMeeting,
+}: {
+  contact: ContactPanelData;
+  onLongPressCopy?: (contact: ContactPanelData) => void;
+  /** Whether the "Book a Meeting" button should be visible for this contact. */
+  showBookMeeting?: boolean;
+  onBookMeeting?: (contact: ContactPanelData) => void;
+}) {
+  // Shared by every copyable row so the gesture behaves identically wherever
+  // it is used, and matches the contact list's 250ms delay.
+  const longPress = onLongPressCopy
+    ? { onLongPress: () => onLongPressCopy(contact), delayLongPress: 250 }
+    : {};
   const [imgError, setImgError] = useState(false);
+  const [savingToDevice, setSavingToDevice] = useState(false);
+  const scanTime = formatScanTime(contact);
 
   const imageUrl = contact.isXsCardUser
     ? (contact.profileImageUrls?.medium ??
@@ -100,6 +155,20 @@ function ContactCard({ contact }: { contact: ContactPanelData }) {
 
   return (
     <View style={styles.content}>
+      {/* Book a Meeting — visible only when the user activated a calendar invite
+          for this specific contact via the Follow-Up Active flow. Sits above
+          the avatar per the layout spec. */}
+      {showBookMeeting && (
+        <TouchableOpacity
+          style={styles.bookMeetingBtn}
+          activeOpacity={0.7}
+          onPress={() => onBookMeeting?.(contact)}
+        >
+          <MaterialIcons name="event" size={18} color="#ffffff" />
+          <Text style={styles.bookMeetingText}>Book a Meeting</Text>
+        </TouchableOpacity>
+      )}
+
       {/* Avatar */}
       <View style={styles.avatarWrap}>
         {showImage && (
@@ -140,6 +209,7 @@ function ContactCard({ contact }: { contact: ContactPanelData }) {
       {/* Phone — tappable to call */}
       <TouchableOpacity
         style={styles.infoRow}
+        {...longPress}
         onPress={() => {
           const dial = phoneFormatted.replace(/[^0-9+]/g, '');
           if (!dial) return;
@@ -161,6 +231,7 @@ function ContactCard({ contact }: { contact: ContactPanelData }) {
       {!!contact.email && (
         <TouchableOpacity
           style={styles.infoRow}
+          {...longPress}
           onPress={() =>
             Linking.openURL(`mailto:${contact.email}`).catch(() =>
               Alert.alert('Unable to email', 'No email app available on this device.')
@@ -179,7 +250,7 @@ function ContactCard({ contact }: { contact: ContactPanelData }) {
 
       {/* How we met */}
       {!!contact.howWeMet && (
-        <View style={styles.infoRow}>
+        <TouchableOpacity style={styles.infoRow} {...longPress} activeOpacity={0.7}>
           <View style={styles.infoIconWrap}>
             <MaterialIcons
               name={contact.howWeMet === 'Scanned QR Code' ? 'qr-code-scanner' : 'place'}
@@ -190,18 +261,59 @@ function ContactCard({ contact }: { contact: ContactPanelData }) {
           <Text style={styles.infoText} numberOfLines={1}>
             {contact.howWeMet}
           </Text>
-        </View>
+        </TouchableOpacity>
       )}
 
-      {/* Date added */}
-      <View style={styles.infoRow}>
+      {/* Date added — always in the viewer's own timezone, so every contact in
+          the list reads on one clock. When the scan happened somewhere else,
+          that local time is added underneath as context. */}
+      <TouchableOpacity style={styles.infoRow} {...longPress} activeOpacity={0.7}>
         <View style={styles.infoIconWrap}>
           <MaterialIcons name="event" size={20} color={COLORS.secondary} />
         </View>
-        <Text style={[styles.infoText, styles.dateText]} numberOfLines={1}>
-          {formatTimestamp(contact.createdAt)}
+        <View style={styles.dateWrap}>
+          <Text style={[styles.infoText, styles.dateText]} numberOfLines={1}>
+            {scanTime.viewerLocal}
+          </Text>
+          {!!scanTime.scannerLocal && (
+            <Text style={styles.scannerTimeText} numberOfLines={1}>
+              {scanTime.scannerLocal} where they scanned
+            </Text>
+          )}
+        </View>
+      </TouchableOpacity>
+
+      {/* Save to Contacts — hands off to the OS's own native "add contact"
+          screen, pre-filled with this person's details. Deliberately not
+          wired to `longPress`: unlike the rows above, this is an action, not
+          a value to copy. */}
+      <TouchableOpacity
+        style={styles.infoRow}
+        activeOpacity={0.7}
+        disabled={savingToDevice}
+        onPress={async () => {
+          setSavingToDevice(true);
+          const result = await saveToDeviceContacts(contact);
+          setSavingToDevice(false);
+          if (result.status === 'error') {
+            Alert.alert('Unable to open Contacts', result.message);
+          }
+          // On success we show nothing here — the native "add contact" screen
+          // is now on top and gives its own save confirmation.
+        }}
+      >
+        <View style={styles.infoIconWrap}>
+          {savingToDevice ? (
+            <ActivityIndicator size="small" color={COLORS.secondary} />
+          ) : (
+            <MaterialIcons name="contact-page" size={20} color={COLORS.secondary} />
+          )}
+        </View>
+        <Text style={styles.infoText} numberOfLines={1}>
+          Save to Contacts
         </Text>
-      </View>
+        <MaterialIcons name="chevron-right" size={18} color={COLORS.gray} />
+      </TouchableOpacity>
     </View>
   );
 }
@@ -213,6 +325,10 @@ export default function ContactDetailPanel({
   dockedTop,
   onClose,
   onIndexChange,
+  onLongPressCopy,
+  expandedTop,
+  calendarInviteContactKeys,
+  onBookMeeting,
 }: ContactDetailPanelProps) {
   const insets = useSafeAreaInsets();
   const [containerH, setContainerH] = useState(0);
@@ -220,8 +336,14 @@ export default function ContactDetailPanel({
   const [snapPos, setSnapPos] = useState<SnapPosition>('hidden');
   const panelRef = useRef<DraggablePreviewPanelRef>(null);
   const listRef = useRef<FlatList<ContactPanelData>>(null);
+  const overlayRef = useRef<View>(null);
   const opened = useRef(false);
   const prevIndex = useRef<number | null>(null);
+  // The overlay's own screen-absolute top, so the parent-supplied expandedTop
+  // (also screen-absolute) can be converted into this panel's local
+  // coordinate space. 0 until measured, which safely falls back to the
+  // original true-top FULL behaviour for the first render or two.
+  const [overlayTopInWindow, setOverlayTopInWindow] = useState(0);
 
   const safeIndex = Math.max(0, Math.min(initialIndex, Math.max(0, contacts.length - 1)));
 
@@ -238,6 +360,21 @@ export default function ContactDetailPanel({
       panelRef.current?.snapTo('docked');
     }
   }, [visible, containerH]);
+
+  // Measure the overlay's own screen-absolute top once it's laid out, so
+  // expandedTop (screen-absolute, from the parent) can be translated into
+  // this panel's local translateY space.
+  useEffect(() => {
+    if (visible && containerH > 0) {
+      overlayRef.current?.measureInWindow((_x, y) => setOverlayTopInWindow(y));
+    }
+  }, [visible, containerH]);
+
+  // Local, panel-relative version of expandedTop. Falls back to 0 (true top —
+  // the original FULL behaviour) until both measurements have landed.
+  const localExpandedTop = expandedTop
+    ? Math.max(0, expandedTop - overlayTopInWindow)
+    : 0;
 
   // When a different contact is tapped (either fresh open, or tapped again
   // while the panel is already showing another one): scroll the list so that
@@ -282,6 +419,7 @@ export default function ContactDetailPanel({
 
   return (
     <View
+      ref={overlayRef}
       style={styles.overlay}
       pointerEvents="box-none"
       onLayout={(e) => setContainerH(e.nativeEvent.layout.height)}
@@ -292,6 +430,8 @@ export default function ContactDetailPanel({
           dockedTop={dockedTop}
           availableHeight={containerH}
           onSnapChange={handleSnapChange}
+          expandedTop={localExpandedTop}
+          peekHeight={PANEL_PEEK_VISIBLE_HEIGHT}
         >
           {/* Close button row — sits just below the drag handle. When the panel is
               expanded to full screen its top reaches under the notch/status bar, so
@@ -319,10 +459,19 @@ export default function ContactDetailPanel({
               <FlatList
                 ref={listRef}
                 data={contacts}
+                extraData={calendarInviteContactKeys}
                 keyExtractor={(item, index) => `${item.phone}-${item.name}-${index}`}
                 renderItem={({ item }) => (
                   <View style={{ height: cardHeight, overflow: 'hidden' }}>
-                    <ContactCard contact={item} />
+                    <ContactCard
+                      contact={item}
+                      onLongPressCopy={onLongPressCopy}
+                      showBookMeeting={
+                        !!calendarInviteContactKeys &&
+                        calendarInviteContactKeys.has(getContactKey(item))
+                      }
+                      onBookMeeting={onBookMeeting}
+                    />
                   </View>
                 )}
                 showsVerticalScrollIndicator={false}
@@ -367,6 +516,30 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 24,
     paddingBottom: 40,
+  },
+  bookMeetingBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: COLORS.primary,
+    paddingVertical: 10,
+    paddingHorizontal: 24,
+    borderRadius: 22,
+    marginBottom: 16,
+    // Subtle elevation so the CTA reads as lifted above the detail rows.
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.12,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  bookMeetingText: {
+    color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '600',
+    fontFamily: 'Montserrat_600SemiBold',
+    letterSpacing: 0.3,
   },
   avatarWrap: {
     marginBottom: 14,
@@ -438,5 +611,19 @@ const styles = StyleSheet.create({
   dateText: {
     color: COLORS.gray,
     fontSize: 14,
+  },
+  // Lets the row hold two stacked lines without disturbing the icon's
+  // vertical centring or the single-line rows above it.
+  dateWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  // Secondary line — quieter than the primary time so the viewer's own clock
+  // stays the thing being read first.
+  scannerTimeText: {
+    color: COLORS.gray,
+    fontSize: 11.5,
+    marginTop: 1,
+    opacity: 0.8,
   },
 });
