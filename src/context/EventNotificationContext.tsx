@@ -5,6 +5,7 @@ import socketService, { EventNotification, SocketServiceConfig } from '../servic
 import { authenticatedFetchWithRefresh, ENDPOINTS } from '../utils/api';
 import { EventPreferences } from '../types/events';
 import { toastService } from '../hooks/useToast';
+import { useAuth } from './AuthContext';
 
 interface EventNotificationContextType {
   // Notification state
@@ -37,6 +38,22 @@ export function EventNotificationProvider({ children }: EventNotificationProvide
   const [preferences, setPreferences] = useState<EventPreferences | null>(null);
   const notificationIdCounter = useRef(0);
 
+  // EventNotificationProvider is mounted at the app root (App.tsx), alongside
+  // AuthProvider, so it is alive during the splash screen too - before Keep Me
+  // Logged In session restoration has finished. `firebaseReady`/`isAuthenticated`
+  // are read-only here; nothing in AuthContext itself is touched.
+  const { firebaseReady, isAuthenticated } = useAuth();
+  // Guards the automatic first connect so it fires exactly once per app
+  // session, the same "once" semantics the old mount-time timer had.
+  const hasAutoConnectedRef = useRef(false);
+  // True only while the silent, automatic startup connection attempt is
+  // in flight (see the auto-connect effect below). A failure during that
+  // specific window must never interrupt the user - see onError below for
+  // why. Any OTHER attempt (a later auto-reconnect, or a manual connect from
+  // EventsScreen/EventPreferencesScreen) is unaffected and still toasts on a
+  // real "Authentication failed" - this flag is false for those.
+  const isSilentAutoConnectRef = useRef(false);
+
   // Initialize socket service and load preferences on mount
   useEffect(() => {
     initializeNotificationService();
@@ -47,6 +64,58 @@ export function EventNotificationProvider({ children }: EventNotificationProvide
       socketService.disconnect();
     };
   }, []);
+
+  // Auto-connect the notifications socket once Firebase auth has definitively
+  // settled - NOT on a blind mount-time timer.
+  //
+  // Root cause this avoids: the old code auto-connected 1s after mount using
+  // whatever `userToken` was cached in AsyncStorage at that instant. With Keep
+  // Me Logged In, that cache exists from the previous session, so the socket
+  // would race AuthContext's own Firebase restoration (onIdTokenChanged ->
+  // ensureFreshIdToken). If the cached token had expired while the app was
+  // closed, the backend rejected it with `authentication_error` ("Authentication
+  // failed") a moment before the real restoration finished refreshing that same
+  // token - producing a misleading "Connection Error" toast for a successful
+  // login. Waiting for `firebaseReady` (set only after ensureFreshIdToken has
+  // already synced a fresh token to AsyncStorage - see authSessionService's
+  // syncTokenToStorage) guarantees the socket only ever connects with a token
+  // AuthContext has already confirmed fresh, so this race can't happen.
+  //
+  // That fixes the client-side staleness race, but it isn't the only way this
+  // specific attempt can fail: the backend's socket auth middleware
+  // (backend/middleware/socketAuth.js) wraps ANY failure during connection -
+  // including its own transient ones (e.g. a slow/cold backend instance
+  // failing the Firestore token-blacklist check) - in the same "Authentication
+  // failed: ..." message, regardless of how fresh the client's token was. That
+  // is exactly the kind of "temporary state during restoration" that must not
+  // be shown as a user-facing failure. isSilentAutoConnectRef (set for the
+  // duration of this specific call only, see connectToSocket below) makes the
+  // toast suppression unconditional for this one silent, unattended attempt -
+  // not just for the staleness case - while leaving it fully intact for any
+  // later or user-initiated attempt (see onError below).
+  useEffect(() => {
+    if (!firebaseReady || !isAuthenticated || hasAutoConnectedRef.current) return;
+
+    let cancelled = false;
+    const attemptAutoConnect = async () => {
+      const shouldAutoConnect = await checkAutoConnectPreference();
+      if (cancelled || hasAutoConnectedRef.current) return;
+      if (shouldAutoConnect) {
+        hasAutoConnectedRef.current = true;
+        isSilentAutoConnectRef.current = true;
+        try {
+          await connectToSocket();
+        } finally {
+          isSilentAutoConnectRef.current = false;
+        }
+      }
+    };
+    attemptAutoConnect();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseReady, isAuthenticated]);
 
   /**
    * Initialize the notification service with socket configuration
@@ -63,8 +132,13 @@ export function EventNotificationProvider({ children }: EventNotificationProvide
       onError: (error) => {
         console.error('[EventNotifications] Socket error:', error);
         if (Platform.OS === 'ios' || Platform.OS === 'android') {
-          // Only show critical errors to users
-          if (error.includes('Authentication failed')) {
+          // Only show critical errors to users - and never for the silent,
+          // automatic startup connect (see isSilentAutoConnectRef above): a
+          // background feature failing quietly during restoration is not a
+          // user-facing failure, no matter why it failed. A later auto-retry
+          // or an explicit user-triggered connect (EventsScreen,
+          // EventPreferencesScreen) still surfaces a real error normally.
+          if (error.includes('Authentication failed') && !isSilentAutoConnectRef.current) {
             toastService.error('Connection Error', 'Failed to connect to real-time updates. Please restart the app.');
           }
         }
@@ -72,14 +146,6 @@ export function EventNotificationProvider({ children }: EventNotificationProvide
     };
 
     socketService.initialize(socketConfig);
-
-    // Auto-connect if user has notifications enabled
-    const shouldAutoConnect = await checkAutoConnectPreference();
-    if (shouldAutoConnect) {
-      setTimeout(() => {
-        connectToSocket();
-      }, 1000); // Delay to ensure app is fully loaded
-    }
   };
 
   /**

@@ -19,6 +19,26 @@ function randomIndex(length: number): number {
   return Math.floor(Math.random() * length);
 }
 
+// How long a rotating fact stays fully visible before the next fade begins.
+const FACT_ROTATE_INTERVAL_MS = 3000;
+// Fade-out/fade-in duration used both when swapping facts and on the final
+// exit below. Unchanged from before - only the minimum display time changes.
+const FADE_DURATION_MS = 400;
+// Floor on how long the splash stays up even when auth restoration resolves
+// almost instantly (e.g. a warm start with an already-valid cached Firebase
+// token). Previously 1500ms, which - combined with the fixed 400ms exit delay
+// below - could clear the splash at ~1.9s: before the first fact had even
+// completed one FACT_ROTATE_INTERVAL_MS (3000ms) cycle, so users only ever
+// saw a single fact flash by, sometimes cut off mid-fade. 4000ms guarantees
+// at least one full rotation (3000ms) plus its fade-in (ending at 3800ms) has
+// finished - landing the cutoff in the next fact's steady state, never
+// mid-transition - while keeping total presentation (this + the 400ms exit
+// delay = ~4.4s) inside the ~3-5s target. This is purely a display-time floor:
+// when auth restoration legitimately takes longer, the screen already stays
+// up until isLoading/firebaseReady say the app is ready (see the effect
+// below) - that behavior is unchanged.
+const MIN_DISPLAY_TIME_MS = 4000;
+
 export default function SplashScreen() {
   const navigation = useNavigation<SplashScreenNavigationProp>();
   const { isLoading, isAuthenticated, keepLoggedIn, firebaseReady } = useAuth();
@@ -39,7 +59,7 @@ export default function SplashScreen() {
       // Fade out → swap fact → fade in.
       Animated.timing(fadeAnim, {
         toValue: 0,
-        duration: 400,
+        duration: FADE_DURATION_MS,
         useNativeDriver: true,
       }).start(() => {
         if (!rotatingRef.current) return;
@@ -50,13 +70,13 @@ export default function SplashScreen() {
         });
         Animated.timing(fadeAnim, {
           toValue: 1,
-          duration: 400,
+          duration: FADE_DURATION_MS,
           useNativeDriver: true,
         }).start();
       });
     };
 
-    intervalId = setInterval(rotateFact, 3000);
+    intervalId = setInterval(rotateFact, FACT_ROTATE_INTERVAL_MS);
 
     return () => {
       rotatingRef.current = false;
@@ -67,7 +87,7 @@ export default function SplashScreen() {
   // ── Auth status text ────────────────────────────────────────────────────────
   // Minimum display time keeps the splash from flashing on/off on fast warm starts.
   useEffect(() => {
-    const timer = setTimeout(() => setMinDisplayTimeElapsed(true), 1500);
+    const timer = setTimeout(() => setMinDisplayTimeElapsed(true), MIN_DISPLAY_TIME_MS);
     return () => clearTimeout(timer);
   }, []);
 
@@ -94,7 +114,7 @@ export default function SplashScreen() {
       } else {
         navigation.replace('SignIn');
       }
-    }, 400);
+    }, FADE_DURATION_MS);
 
     return () => clearTimeout(timer);
   }, [isLoading, firebaseReady, minDisplayTimeElapsed, isAuthenticated, navigation]);

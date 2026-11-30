@@ -9,6 +9,7 @@
  */
 import React, { useRef, useState, useEffect } from 'react';
 import { Text, TextInput, TouchableOpacity, StyleSheet, Platform, TextStyle } from 'react-native';
+import { usePreviewFocus } from './PreviewFocusContext';
 
 interface InlineTextFieldProps {
   value: string;
@@ -31,11 +32,24 @@ export default function InlineTextField({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
   const inputRef = useRef<TextInput>(null);
+  // Lets the preview's scroll container keep this field clear of the keyboard.
+  // Outside a PreviewFocusProvider both of these are no-ops.
+  const { onFocusField, onBlurField } = usePreviewFocus();
 
   // Keep draft in sync with external value changes (e.g. form ↔ preview sync).
   useEffect(() => {
     if (!editing) setDraft(value);
   }, [value, editing]);
+
+  // Catch-all release of the focus claim. onBlur covers tapping away, but not
+  // submitting (which unmounts the input) or the field disappearing because the
+  // template changed. Passing the captured node means a release arriving after
+  // another field has taken focus is ignored rather than cancelling it.
+  useEffect(() => {
+    if (!editing) return;
+    const node = inputRef.current;
+    return () => onBlurField(node);
+  }, [editing, onBlurField]);
 
   // Not editable — render a plain Text element.
   if (!onChange) {
@@ -52,7 +66,11 @@ export default function InlineTextField({
         ref={inputRef}
         value={draft}
         onChangeText={setDraft}
+        // Fires once autoFocus lands, which is also when the keyboard is on its
+        // way up — the moment the container needs to know what to keep visible.
+        onFocus={() => onFocusField(inputRef.current)}
         onBlur={() => {
+          onBlurField(inputRef.current);
           setEditing(false);
           onChange(draft);
         }}

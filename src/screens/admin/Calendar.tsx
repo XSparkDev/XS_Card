@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, ScrollView, Platform, Modal, Alert, TextInput, KeyboardAvoidingView, Animated, ActivityIndicator, FlatList, TouchableWithoutFeedback, InteractionManager, Linking, Share, Clipboard, RefreshControl } from 'react-native';
+import { StyleSheet, View, Text, TouchableOpacity, ScrollView, Platform, Modal, Alert, TextInput, KeyboardAvoidingView, Animated, ActivityIndicator, FlatList, TouchableWithoutFeedback, InteractionManager, Linking, RefreshControl } from 'react-native';
 import { Calendar as RNCalendar, DateData } from 'react-native-calendars';
 import { COLORS } from '../../constants/colors';
 import AdminHeader from '../../components/AdminHeader';
@@ -10,24 +10,17 @@ import { AdminTabParamList, AuthStackParamList } from '../../types';
 import { API_BASE_URL, ENDPOINTS, getUserId, buildUrl, authenticatedFetchWithRefresh, forceLogoutExpiredToken, useToast } from '../../utils/api';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useRoute, RouteProp } from '@react-navigation/native';
 import { StackNavigationProp } from '@react-navigation/stack';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
-import { MaterialIcons } from '@expo/vector-icons';
 import { useMeetingNotifications, MeetingNotificationSummary } from '../../context/MeetingNotificationContext';
 import { RootStackParamList } from '../../types';
+import { presentShareSheet, buildCalendarShare } from '../../services/shareService';
+import { usePremiumUpsell } from '../../hooks/usePremiumUpsell';
 
 type CalendarNavigationProp = BottomTabNavigationProp<AdminTabParamList, 'Calendar'>;
 type CalendarScreenNavigationProp = NativeStackNavigationProp<RootStackParamList>;
-
-interface ShareOption {
-  id: string;
-  name: string;
-  icon: 'whatsapp' | 'send' | 'email' | 'linkedin' | 'content-copy';
-  color: string;
-  action: () => void;
-}
 
 // Contact interface for calendar (matches ContactScreen.tsx)
 interface Contact {
@@ -1392,11 +1385,50 @@ export default function Calendar() {
   const [isDeletingMeeting, setIsDeletingMeeting] = useState(false);
   const [expandedMenuIndex, setExpandedMenuIndex] = useState<number | null>(null);
   const navigation = useNavigation<CalendarScreenNavigationProp>();
+  const route = useRoute<RouteProp<AdminTabParamList, 'Calendar'>>();
+  const { isPremium, isLoadingUserStatus, triggerUpsell } = usePremiumUpsell();
   const { updateNotifications } = useMeetingNotifications();
   const toast = useToast();
   const [userInfo, setUserInfo] = useState<{ name: string; surname: string; email: string } | null>(null);
   const [userId, setUserId] = useState<string>('');
-  const [isShareModalVisible, setIsShareModalVisible] = useState(false);
+
+  // A contact carried in from ContactScreen's "Book a Meeting" action
+  // (route.params.presetContact). `presetContactHandledRef` makes sure we only
+  // react to it once per navigation, not on every re-render.
+  const presetContact = route.params?.presetContact as Contact | undefined;
+  const presetContactHandledRef = useRef(false);
+  // Staged here between "time picked" and "contact step" so the time-slot
+  // handler below can skip the manual contact picker and hand this straight
+  // to handleContactSelect — the exact same function a manual pick uses.
+  const presetContactPendingRef = useRef<Contact | null>(null);
+
+  // Reuses the same upsell copy as the Calendar entry points elsewhere
+  // (SideMenu, ContactScreen) so the restriction reads identically no matter
+  // where it fires from.
+  const CALENDAR_UPSELL_CONFIG = {
+    featureName: 'Calendar',
+    description: 'The Calendar gives you full control over your event schedule. Upgrade to Premium to unlock it.',
+    icon: 'calendar-clock',
+    bodyText: 'Never miss an event. You have contacts ready to create an appointment and send a real invite.',
+  };
+
+  // Auto-continue the "book a meeting" flow that started on a contact: as
+  // soon as premium status is known, open the time picker with this contact
+  // already staged. Free users get the same upsell instead — this is a
+  // defense-in-depth check (ContactScreen already gates before navigating
+  // here), so Calendar itself never lets meeting creation through un-gated.
+  useEffect(() => {
+    if (!presetContact || presetContactHandledRef.current || isLoadingUserStatus) return;
+    presetContactHandledRef.current = true;
+
+    if (!isPremium) {
+      triggerUpsell(CALENDAR_UPSELL_CONFIG);
+      return;
+    }
+
+    presetContactPendingRef.current = presetContact;
+    setIsTimeModalVisible(true);
+  }, [presetContact, isPremium, isLoadingUserStatus]);
 
   // Helper function to detect if location looks like an address or URL
   const isAddressLike = (location: string): boolean => {
@@ -1484,118 +1516,22 @@ export default function Calendar() {
     return `${API_BASE_URL}/public/calendar/${userId}.html`;
   };
 
-  // Share calendar link - opens modal
-  const shareCalendarLink = () => {
-    const link = getCalendarLink();
-    if (!link) {
-      Alert.alert('Error', 'Unable to generate calendar link');
-      return;
-    }
-    setIsShareModalVisible(true);
-  };
-
-  // Share options array (same as CalendarPreferencesScreen)
-  const shareOptions: ShareOption[] = [
-    {
-      id: 'whatsapp',
-      name: 'WhatsApp',
-      icon: 'whatsapp',
-      color: '#25D366',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Schedule a meeting with me: ${link}`;
-        Linking.openURL(`whatsapp://send?text=${encodeURIComponent(message)}`).catch(() => {
-          Alert.alert('Error', 'WhatsApp is not installed on your device');
-        });
-      }
-    },
-    {
-      id: 'telegram',
-      name: 'Telegram',
-      icon: 'send',
-      color: '#0088cc',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Schedule a meeting with me: ${link}`;
-        Linking.openURL(`tg://msg?text=${encodeURIComponent(message)}`).catch(() => {
-          Alert.alert('Error', 'Telegram is not installed on your device');
-        });
-      }
-    },
-    {
-      id: 'email',
-      name: 'Email',
-      icon: 'email',
-      color: '#EA4335',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Hello,\n\nSchedule a meeting with me using this link: ${link}\n\nBest regards`;
-        const emailUrl = `mailto:?subject=${encodeURIComponent('Book a Meeting')}&body=${encodeURIComponent(message)}`;
-        Linking.openURL(emailUrl).catch(() => {
-          Alert.alert('Error', 'Could not open email client');
-        });
-      }
-    },
-    {
-      id: 'linkedin',
-      name: 'LinkedIn',
-      icon: 'linkedin',
-      color: '#0077B5',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Schedule a meeting with me!`;
-        const linkedinUrl = `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(link)}&summary=${encodeURIComponent(message)}`;
-        Linking.openURL(linkedinUrl).catch(() => {
-          Alert.alert('Error', 'Could not open LinkedIn');
-        });
-      }
-    },
-    {
-      id: 'copy',
-      name: 'Copy link',
-      icon: 'content-copy',
-      color: '#6B7280',
-      action: async () => {
-        await copyCalendarLink();
-      }
-    }
-  ];
-
-  const handlePlatformSelect = (platform: string) => {
-    const selectedOption = shareOptions.find(opt => opt.id === platform);
-    if (selectedOption) {
-      selectedOption.action();
-      setIsShareModalVisible(false);
-    }
-  };
-
-  const copyCalendarLink = async () => {
+  // Share the booking link straight to the OS share sheet — no intermediate
+  // picker. Copying the link is still available, from the sheet's own Copy action.
+  const shareCalendarLink = async () => {
     const link = getCalendarLink();
     if (!link) {
       Alert.alert('Error', 'Unable to generate calendar link');
       return;
     }
 
-    Clipboard.setString(link);
-    Alert.alert('Copied!', 'Calendar link copied to clipboard');
+    const result = await presentShareSheet(buildCalendarShare(link));
+    if (result.outcome === 'failed') {
+      Alert.alert('Error', 'Could not open share options');
+    }
   };
-  
+
+
   const timeSlots = [
     '09:00', '10:00', '11:00', '12:00',
     '13:00', '14:00', '15:00', '16:00',
@@ -1814,7 +1750,14 @@ export default function Calendar() {
 
   const handleSaveEvent = async () => {
     if (isCreatingMeeting) return;
-    
+
+    // Final guard right before persistence — a free user must never be able
+    // to create a meeting no matter how this function got reached.
+    if (!isPremium) {
+      triggerUpsell(CALENDAR_UPSELL_CONFIG);
+      return;
+    }
+
     try {
       setIsCreatingMeeting(true);
 
@@ -2381,11 +2324,15 @@ const renderEventDate = (dateStr: string) => {
             styles.scheduleMeetingButtonActive
           ]}
           onPress={() => {
+            // Single choke point for every Calendar-initiated meeting: blocks
+            // free users here, before any time/contact/note step ever runs,
+            // regardless of how they reached this screen.
+            if (triggerUpsell(CALENDAR_UPSELL_CONFIG)) return;
             setIsTimeModalVisible(true);
           }}
         >
-          <MaterialCommunityIcons 
-            name="calendar-plus" 
+          <MaterialCommunityIcons
+            name="calendar-plus"
             size={20} 
             color={COLORS.white} 
             style={styles.scheduleMeetingIcon}
@@ -2523,7 +2470,16 @@ const renderEventDate = (dateStr: string) => {
                       try {
                         setTransitionMessage('Loading contacts...');
                         await loadContacts();
-                        setIsContactsModalVisible(true);
+                        // Arrived here from a contact's "Book a Meeting" action — skip
+                        // the manual picker and attach that contact the same way a
+                        // manual selection would, via the same handleContactSelect path.
+                        const preset = presetContactPendingRef.current;
+                        presetContactPendingRef.current = null;
+                        if (preset) {
+                          handleContactSelect([preset]);
+                        } else {
+                          setIsContactsModalVisible(true);
+                        }
                       } catch (error) {
                         console.error('Error loading contacts:', error);
                         Alert.alert('Error', 'Failed to load contacts. Please try again.');
@@ -2643,55 +2599,6 @@ const renderEventDate = (dateStr: string) => {
         userInfo={userInfo}
         contacts={contacts}
       />
-
-      {/* Share Modal */}
-      <Modal
-        visible={isShareModalVisible}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => {
-          setIsShareModalVisible(false);
-        }}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.shareModalContent}>
-            <TouchableOpacity
-              style={styles.shareModalCloseButton}
-              onPress={() => {
-                setIsShareModalVisible(false);
-              }}
-            >
-              <MaterialIcons name="close" size={24} color={COLORS.black} />
-            </TouchableOpacity>
-
-            <Text style={styles.shareModalTitle}>Share via</Text>
-            <View style={styles.shareOptions}>
-              {shareOptions.map((option) => (
-                <TouchableOpacity
-                  key={option.id}
-                  style={styles.shareOption}
-                  onPress={() => handlePlatformSelect(option.id)}
-                >
-                  <View style={[styles.iconCircle, { backgroundColor: option.color }]}>
-                    {option.id === 'whatsapp' ? (
-                      <MaterialCommunityIcons name="whatsapp" size={22} color={COLORS.white} />
-                    ) : option.id === 'linkedin' ? (
-                      <MaterialCommunityIcons name="linkedin" size={22} color={COLORS.white} />
-                    ) : (
-                      <MaterialIcons
-                        name={option.icon as 'send' | 'email' | 'content-copy'}
-                        size={22}
-                        color={COLORS.white}
-                      />
-                    )}
-                  </View>
-                  <Text style={styles.shareOptionText} numberOfLines={1}>{option.name}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-          </View>
-        </View>
-      </Modal>
 
       <EntryInfoModal
         icon="calendar-clock"
@@ -3835,60 +3742,5 @@ const styles = StyleSheet.create({
     color: COLORS.black,
     fontWeight: '500',
     textAlign: 'center',
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  shareModalContent: {
-    backgroundColor: COLORS.white,
-    padding: 30,
-    borderRadius: 24,
-    width: '90%',
-    maxWidth: 400,
-    alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 20 },
-    shadowOpacity: 0.3,
-    shadowRadius: 60,
-    elevation: 20,
-  },
-  shareModalCloseButton: {
-    position: 'absolute',
-    top: 10,
-    right: 10,
-  },
-  shareModalTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 20,
-  },
-  shareOptions: {
-    flexDirection: 'row',
-    justifyContent: 'space-evenly',
-    width: '100%',
-    paddingHorizontal: 5,
-  },
-  shareOption: {
-    alignItems: 'center',
-    padding: 4,
-    flex: 1,
-    maxWidth: 60,
-  },
-  shareOptionText: {
-    fontSize: 10,
-    color: COLORS.black,
-    marginTop: 4,
-    textAlign: 'center',
-    fontWeight: '500',
-  },
-  iconCircle: {
-    width: 45,
-    height: 45,
-    borderRadius: 22.5,
-    justifyContent: 'center',
-    alignItems: 'center',
   },
 });

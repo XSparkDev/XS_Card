@@ -20,11 +20,12 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.p.zzles.xscard",
-      "buildNumber": "1",
+      "buildNumber": "6",
       "icon": "./assets/icons/icon.png",
       "infoPlist": {
         "NSCameraUsageDescription": "XSCard uses the camera to let you take profile pictures and company logos during account setup and card creation. This helps create professional digital business cards.",
-        "NSLocationWhenInUseUsageDescription": "XS Card uses your location to record where you exchange contacts, so you can remember where you met each connection and get more context for your networking."
+        "NSLocationWhenInUseUsageDescription": "XS Card uses your location to record where you exchange contacts, so you can remember where you met each connection and get more context for your networking.",
+        "NSContactsUsageDescription": "XS Card lets you save the contacts you exchange straight into your phone's Contacts app."
       },
       "scheme": "com.p.zzles.xscard"
     },
@@ -34,6 +35,7 @@
         "backgroundColor": "#FFFFFF"
       },
       "package": "com.p.zzles.xscard",
+      "versionCode": 43,
       "permissions": [
         "INTERNET",
         "CAMERA",

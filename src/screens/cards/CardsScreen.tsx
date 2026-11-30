@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { StyleSheet, Text, View, Image, TouchableOpacity, Animated, ScrollView, ImageStyle, Modal, Linking, Alert, TextInput, ViewStyle, ActivityIndicator, Platform, Dimensions, Share } from 'react-native';
+import { StyleSheet, Text, View, Image, TouchableOpacity, Animated, ScrollView, ImageStyle, Modal, Linking, Alert, TextInput, ViewStyle, ActivityIndicator, Platform, Dimensions } from 'react-native';
 import { tabBarScrollY } from '../../utils/tabBarScroll';
 import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { COLORS } from '../../constants/colors';
@@ -29,6 +29,7 @@ import CardTemplate5 from '../../components/cards/CardTemplate5';
 import { getAltNumber, migrateAltNumbersToBackend } from '../../utils/tempAltNumber';
 import GradientAvatar from '../../components/GradientAvatar';
 import { usePremiumUpsell } from '../../hooks/usePremiumUpsell';
+import { presentShareSheet, buildCardShare } from '../../services/shareService';
 
 // Scan counter color coding: 1-2 scans green, 3-4 orange, 5 (limit) red.
 const SCAN_COUNTER_COLORS: Record<'green' | 'orange' | 'red', string> = {
@@ -77,14 +78,6 @@ interface CardData {
   isSpeakerEngagementCard?: boolean;
 }
 
-interface ShareOption {
-  id: string;
-  name: string;
-  icon: 'whatsapp' | 'send' | 'email' | 'more-horiz' | 'linkedin';
-  color: string;
-  action: () => void;
-}
-
 // Add this mapping for social icons
 const socialIcons: { [key: string]: keyof typeof MaterialCommunityIcons.glyphMap } = {
   whatsapp: 'whatsapp',
@@ -130,8 +123,6 @@ export default function CardsScreen() {
   const { notifyScroll } = useTooltipContext();
   // Remove cardData state since it's now part of userData
   const borderRotation = useRef(new Animated.Value(0)).current;
-  const [isShareModalVisible, setIsShareModalVisible] = useState(false);
-  const [selectedPlatform, setSelectedPlatform] = useState<string | null>(null);
 
   // Add loading state
   const [isLoading, setIsLoading] = useState(true);
@@ -564,122 +555,18 @@ export default function CardsScreen() {
     outputRange: ['0deg', '360deg'],
   });
 
-  const shareOptions: ShareOption[] = [
-    {
-      id: 'whatsapp',
-      name: 'WhatsApp',
-      icon: 'whatsapp',
-      color: '#25D366',
-      action: async () => {
-        if (!userData?.id) {
-          Alert.alert('Error', 'User data not available');
-          return;
-        }
-        const saveContactUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-        const message = `Check out my digital business card! ${saveContactUrl}`;
-        Linking.openURL(`whatsapp://send?text=${encodeURIComponent(message)}`).catch(() => {
-          Alert.alert('Error', 'WhatsApp is not installed on your device');
-        });
-      }
-    },
-    {
-      id: 'telegram',
-      name: 'Telegram',
-      icon: 'send',
-      color: '#0088cc',
-      action: async () => {
-        if (!userData?.id) {
-          Alert.alert('Error', 'User data not available');
-          return;
-        }
-        const saveContactUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-        const message = `Check out my digital business card! ${saveContactUrl}`;
-        Linking.openURL(`tg://msg?text=${encodeURIComponent(message)}`).catch(() => {
-          Alert.alert('Error', 'Telegram is not installed on your device');
-        });
-      }
-    },
-    {
-      id: 'email',
-      name: 'Email',
-      icon: 'email',
-      color: '#EA4335',
-      action: async () => {
-        if (!userData?.id || !userData.cards || !userData.cards[currentPage]) {
-          Alert.alert('Error', 'User data not available');
-          return;
-        }
-        
-        const currentCard = userData.cards[currentPage];
-        const saveContactUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-        
-        // Make it clear in the message who is sending this card
-        const message = `Hello,\n\nI'm ${currentCard.name} ${currentCard.surname} from ${currentCard.company}.\n\nHere's my digital business card: ${saveContactUrl}\n\nBest regards,\n${currentCard.name} ${currentCard.surname}\n${currentCard.phone}\n${currentCard.email}`;
-        
-        // Try to set Reply-To header with the card's email, and make subject clearer
-        const emailUrl = `mailto:?reply-to=${encodeURIComponent(currentCard.email)}&cc=${encodeURIComponent(currentCard.email)}&subject=${encodeURIComponent(`Digital Business Card - ${currentCard.name} ${currentCard.surname}, ${currentCard.company}`)}&body=${encodeURIComponent(message)}`;
-        
-        Linking.openURL(emailUrl).catch(() => {
-          Alert.alert('Error', 'Could not open email client');
-        });
-      }
-    },
-    {
-      id: 'linkedin',
-      name: 'LinkedIn',
-      icon: 'linkedin',
-      color: '#0077B5',
-      action: async () => {
-        if (!userData?.id) {
-          Alert.alert('Error', 'User data not available');
-          return;
-        }
-        
-        const saveContactUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-        const message = `Check out my digital business card!`;
-        
-        const linkedinUrl = `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(saveContactUrl)}&summary=${encodeURIComponent(message)}`;
-        
-        Linking.openURL(linkedinUrl).catch(() => {
-          Alert.alert('Error', 'Could not open LinkedIn');
-        });
-      }
-    },
-    {
-      id: 'more',
-      name: 'More',
-      icon: 'more-horiz',
-      color: '#6B7280',
-      action: async () => {
-        if (!userData?.id) {
-          Alert.alert('Error', 'User data not available');
-          return;
-        }
-        
-        const saveContactUrl = `${API_BASE_URL}/saveContact.html?userId=${userData.id}`;
-        const message = `Check out my digital business card!`;
-        
-        try {
-          await Share.share({
-            message: `${message}\n\n${saveContactUrl}`,
-            url: saveContactUrl,
-            title: 'My Digital Business Card'
-          });
-        } catch (error) {
-          Alert.alert('Error', 'Could not open share options');
-        }
-      }
+  // Share the card straight to the OS share sheet — no intermediate picker.
+  const handleShareCard = useCallback(async () => {
+    if (!userData?.id) {
+      Alert.alert('Error', 'User data not available');
+      return;
     }
-  ];
 
-  const handlePlatformSelect = (platform: string) => {
-    const selectedOption = shareOptions.find(opt => opt.id === platform);
-    if (selectedOption) {
-      selectedOption.action();
-      setIsShareModalVisible(false);
-      setSelectedPlatform(null);
+    const result = await presentShareSheet(buildCardShare(API_BASE_URL, userData.id));
+    if (result.outcome === 'failed') {
+      Alert.alert('Error', 'Could not open share options');
     }
-  };
+  }, [userData?.id]);
 
   const handleAddToWallet = async () => {
     try {
@@ -1167,7 +1054,7 @@ export default function CardsScreen() {
                     qrUri={effectiveQrUri(index)}
                     colorFallback={colorScheme}
                     isWalletLoading={isWalletLoading}
-                    onPressShare={() => setIsShareModalVisible(true)}
+                    onPressShare={handleShareCard}
                     onPressWallet={handleAddToWallet}
                     onPressEmail={handleEmailPress}
                     onPressPhone={handlePhonePress}
@@ -1197,7 +1084,7 @@ export default function CardsScreen() {
                     qrUri={effectiveQrUri(index)}
                     colorFallback={colorScheme}
                     isWalletLoading={isWalletLoading}
-                    onPressShare={() => setIsShareModalVisible(true)}
+                    onPressShare={handleShareCard}
                     onPressWallet={handleAddToWallet}
                     onPressEmail={handleEmailPress}
                     onPressPhone={handlePhonePress}
@@ -1227,7 +1114,7 @@ export default function CardsScreen() {
                     qrUri={effectiveQrUri(index)}
                     colorFallback={colorScheme}
                     isWalletLoading={isWalletLoading}
-                    onPressShare={() => setIsShareModalVisible(true)}
+                    onPressShare={handleShareCard}
                     onPressWallet={handleAddToWallet}
                     onPressEmail={handleEmailPress}
                     onPressPhone={handlePhonePress}
@@ -1257,7 +1144,7 @@ export default function CardsScreen() {
                     qrUri={effectiveQrUri(index)}
                     colorFallback={colorScheme}
                     isWalletLoading={isWalletLoading}
-                    onPressShare={() => setIsShareModalVisible(true)}
+                    onPressShare={handleShareCard}
                     onPressWallet={handleAddToWallet}
                     onPressEmail={handleEmailPress}
                     onPressPhone={handlePhonePress}
@@ -1566,7 +1453,7 @@ export default function CardsScreen() {
                   suppressed={index !== currentPage}
                 >
                   <TouchableOpacity
-                    onPress={() => setIsShareModalVisible(true)}
+                    onPress={handleShareCard}
                     style={[getDynamicStyles(card.colorScheme || colorScheme).shareButton]}
                   >
                     <MaterialIcons name="share" size={isTablet() ? scale(24) : 24} color={COLORS.white} />
@@ -1676,92 +1563,6 @@ export default function CardsScreen() {
         </View>
       )}
       </View>
-
-      <Modal
-        visible={isShareModalVisible}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => {
-          setIsShareModalVisible(false);
-          setSelectedPlatform(null);
-        }}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={[
-            styles.modalContent,
-            isTablet() && {
-              padding: scale(30),
-              borderRadius: scale(24),
-              maxWidth: scale(600),
-            }
-          ]}>
-            <TouchableOpacity
-              style={styles.closeButton}
-              onPress={() => {
-                setIsShareModalVisible(false);
-                setSelectedPlatform(null);
-              }}
-            >
-              <MaterialIcons name="close" size={isTablet() ? scale(24) : 24} color={COLORS.black} />
-            </TouchableOpacity>
-
-            <Text style={[
-              styles.modalTitle,
-              isTablet() && { fontSize: scale(18), marginBottom: scale(20) }
-            ]}>
-              Share via
-            </Text>
-            <View style={styles.shareOptions}>
-              {shareOptions.map((option) => (
-                <TouchableOpacity
-                  key={option.id}
-                  style={[
-                    styles.shareOption,
-                    isTablet() && { padding: scale(4), maxWidth: scale(60) }
-                  ]}
-                  onPress={() => handlePlatformSelect(option.id)}
-                >
-                  <View style={[
-                    styles.iconCircle,
-                    { backgroundColor: option.color },
-                    isTablet() && {
-                      width: scale(45),
-                      height: scale(45),
-                      borderRadius: scale(22.5),
-                    }
-                  ]}>
-                    {option.id === 'whatsapp' ? (
-                      <MaterialCommunityIcons 
-                        name="whatsapp" 
-                        size={isTablet() ? scale(22) : 22} 
-                        color={COLORS.white} 
-                      />
-                    ) : option.id === 'linkedin' ? (
-                      <MaterialCommunityIcons 
-                        name="linkedin" 
-                        size={isTablet() ? scale(22) : 22} 
-                        color={COLORS.white} 
-                      />
-                    ) : (
-                      <MaterialIcons 
-                        name={option.icon as 'send' | 'email' | 'more-horiz'} 
-                        size={isTablet() ? scale(22) : 22} 
-                        color={COLORS.white} 
-                      />
-                    )}
-                  </View>
-                  <Text style={[
-                    styles.shareOptionText,
-                    isTablet() && { fontSize: scale(10), marginTop: scale(4) }
-                  ]} numberOfLines={1}>
-                    {option.name}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-          </View>
-        </View>
-      </Modal>
 
       <Modal
         visible={isOptionsModalVisible}
@@ -2092,32 +1893,6 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: 'bold',
     marginBottom: 20,
-  },
-  shareOptions: {
-    flexDirection: 'row',
-    justifyContent: 'space-evenly',
-    width: '100%',
-    paddingHorizontal: 5,
-  },
-  shareOption: {
-    alignItems: 'center',
-    padding: 4,
-    flex: 1,
-    maxWidth: 60,
-  },
-  shareOptionText: {
-    fontSize: 10,
-    color: COLORS.black,
-    marginTop: 4,
-    textAlign: 'center',
-    fontWeight: '500',
-  },
-  iconCircle: {
-    width: 45,
-    height: 45,
-    borderRadius: 22.5,
-    justifyContent: 'center',
-    alignItems: 'center',
   },
   optionText: {
     fontSize: 16,
