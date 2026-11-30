@@ -3,6 +3,10 @@ const { sendMailWithStatus } = require('../public/Utils/emailService');
 const { checkUserExistsByEmail } = require('../utils/userDetection');
 const { linkContactToXsCardUser } = require('../utils/contactLinking');
 const { createCampaign } = require('./followUpService');
+// One serializer for every contact response. This file previously had its own
+// copy that emitted `createdAt` as an ISO string while contactController emitted
+// a display string, so the app received two different shapes for the same field.
+const { serializeContactList, normalizeTimeZone } = require('../utils/contactSerializer');
 const { v4: uuidv4 } = require('uuid');
 
 const FREE_PLAN_CONTACT_LIMIT = 20;
@@ -11,12 +15,6 @@ const normalizeCardIndex = (cardIndex) => {
   const parsedCardIndex = Number.parseInt(cardIndex, 10);
   return Number.isInteger(parsedCardIndex) && parsedCardIndex >= 0 ? parsedCardIndex : 0;
 };
-
-const serializeContactList = (contactList) =>
-  contactList.map((contact) => ({
-    ...contact,
-    createdAt: contact.createdAt ? contact.createdAt.toDate().toISOString() : new Date().toISOString(),
-  }));
 
 const addPublicContact = async ({ userId, contactInfo, cardIndex }) => {
   if (!userId || !contactInfo) {
@@ -86,6 +84,16 @@ const addPublicContact = async ({ userId, contactInfo, cardIndex }) => {
     // provided, otherwise stored as null so the field is always present.
     location: contactInfo.location || null,
     locationCapturedAt: contactInfo.locationCapturedAt || (contactInfo.location && contactInfo.location.capturedAt) || null,
+    // Where the scan physically happened. `createdAt` below is an absolute
+    // instant and carries no zone — this is what lets a viewer render the
+    // scanner's own local time as well as their own. Read from the browser's
+    // Intl API at submit time: no API call, no geolocation prompt, and it
+    // tracks DST automatically because it is a zone ID, not a fixed offset.
+    // Null for older browsers and for every contact created before this shipped.
+    scanTimeZone: normalizeTimeZone(contactInfo.scanTimeZone),
+    // Fallback for the rare case a zone ID is unavailable or unrecognised.
+    scanUtcOffsetMinutes:
+      Number.isFinite(contactInfo.scanUtcOffsetMinutes) ? contactInfo.scanUtcOffsetMinutes : null,
     followUpStatus: 'active',
     createdAt: admin.firestore.Timestamp.now(),
   };

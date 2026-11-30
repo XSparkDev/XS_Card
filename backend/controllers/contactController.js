@@ -1,6 +1,6 @@
 const { db, admin } = require('../firebase.js');
 const { transporter, sendMailWithStatus } = require('../public/Utils/emailService');
-const { formatDate } = require('../utils/dateFormatter');
+const { serializeContactList } = require('../utils/contactSerializer');
 const { cancelCampaignByContact, markAsContacted } = require('../services/followUpService');
 // Note: Public contact linking now lives in publicContactController/publicContactService.
 
@@ -24,9 +24,13 @@ exports.getAllContacts = async (req, res) => {
 
         const contacts = [];
         snapshot.forEach(doc => {
+            const data = doc.data();
             contacts.push({
                 id: doc.id,
-                ...doc.data()
+                ...data,
+                // Previously emitted raw Firestore timestamps, which serialize as
+                // `{_seconds}` and rendered as "Invalid date" on the client.
+                contactList: serializeContactList(data.contactList)
             });
         });
 
@@ -62,22 +66,9 @@ exports.getContactById = async (req, res) => {
         console.log('Raw contact data:', data); // Debug log
 
         if (data.contactList) {
-            // Sort by createdAt descending (newest first)
-            data.contactList.sort((a, b) => {
-                const aTime = a.createdAt?.seconds || 0;
-                const bTime = b.createdAt?.seconds || 0;
-                return bTime - aTime; // Descending order
-            });
-            
-            data.contactList = data.contactList.map(contact => ({
-                ...contact,
-                // Machine-readable capture time (epoch ms) for filtering/sorting on the
-                // client. Kept alongside the human-formatted `createdAt` below.
-                createdAtMs: contact.createdAt?.seconds != null
-                    ? contact.createdAt.seconds * 1000
-                    : (contact.createdAt?._seconds != null ? contact.createdAt._seconds * 1000 : null),
-                createdAt: formatDate(contact.createdAt) // Format for display
-            }));
+            // Sorts newest-first and attaches createdAtISO / createdAtMs /
+            // scanTimeZone. See utils/contactSerializer for the contract.
+            data.contactList = serializeContactList(data.contactList);
         }
 
         // Send the data without modification
@@ -168,10 +159,7 @@ exports.addContact = async (req, res) => {
         
         res.status(201).send({ 
             message: 'Contact added successfully',
-            contactList: currentContacts.map(contact => ({
-                ...contact,
-                createdAt: formatDate(contact.createdAt)
-            })),
+            contactList: serializeContactList(currentContacts),
             remainingContacts: userData.plan === 'free' ? 
                 FREE_PLAN_CONTACT_LIMIT - currentContacts.length : 
                 'unlimited'

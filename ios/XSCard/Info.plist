@@ -32,7 +32,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>6</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>LSRequiresIPhoneOS</key>
@@ -46,6 +46,8 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Allow $(PRODUCT_NAME) to access your camera</string>
+	<key>NSContactsUsageDescription</key>
+	<string>XS Card lets you save the contacts you exchange straight into your phone's Contacts app.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>XS Card uses your location to record where you exchange contacts, so you can remember where you met each connection and get more context for your networking.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

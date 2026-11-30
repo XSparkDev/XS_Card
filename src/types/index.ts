@@ -29,12 +29,40 @@ export interface PaymentPendingParams {
 export type AdminTabParamList = {
   Analytics: undefined;
   Contacts: undefined;
-  Calendar: undefined;
+  Calendar: { presetContact?: CalendarPresetContact } | undefined;
   Settings: undefined;
   Cards: undefined;
   SignIn: undefined;
   MainApp: undefined;
 };
+
+/**
+ * Minimal contact shape carried into the Calendar tab when a meeting is
+ * started from a contact's "Book a Meeting" action (ContactScreen.tsx), so
+ * Calendar can preselect that contact instead of making the user pick it
+ * again. Deliberately separate from the `Contact` type above, which is an
+ * unrelated, older shape used by the card editor.
+ */
+export interface CalendarPresetContact {
+  id?: string;
+  name: string;
+  surname: string;
+  phone: string;
+  email?: string;
+  company?: string;
+  howWeMet: string;
+  createdAt: string;
+  isXsCardUser?: boolean;
+  sourceUserId?: string;
+  sourceCardIndex?: number;
+  profileImageUrl?: string | null;
+  profileImageUrls?: {
+    thumbnail?: string;
+    medium?: string;
+    large?: string;
+    original?: string;
+  } | null;
+}
 
 export type RootStackParamList = {
   Auth: undefined;

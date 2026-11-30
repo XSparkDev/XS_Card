@@ -8,7 +8,6 @@ import {
   TouchableOpacity,
   TextInput,
   Alert,
-  Share,
   Clipboard,
   ActivityIndicator,
   Animated,
@@ -17,18 +16,18 @@ import {
   Platform,
   Modal,
   Pressable,
-  Linking,
 } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Ionicons } from '@expo/vector-icons';
 import { COLORS as colors } from '../../constants/colors';
-import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { MaterialIcons } from '@expo/vector-icons';
 import { Calendar as RNCalendar, DateData } from 'react-native-calendars';
 import { RootStackParamList, CalendarPreferences, WorkingHours, BlockedDateRange } from '../../types';
 import { getCalendarPreferences, updateCalendarPreferences, API_BASE_URL } from '../../utils/api';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { presentShareSheet, buildCalendarShare } from '../../services/shareService';
 
 const COLORS = {
   primary: colors.primary,
@@ -73,14 +72,6 @@ interface AvailableEmail {
   label: string;
 }
 
-interface ShareOption {
-  id: string;
-  name: string;
-  icon: 'whatsapp' | 'send' | 'email' | 'more-horiz' | 'linkedin';
-  color: string;
-  action: () => void;
-}
-
 const ANIMATION_DURATION = 300;
 const DROPDOWN_MAX_HEIGHT = 200;
 
@@ -108,7 +99,6 @@ export default function CalendarPreferencesScreen() {
   const [newSlotInputs, setNewSlotInputs] = useState<Record<string, string>>({});
   const [showTimePicker, setShowTimePicker] = useState<Record<string, boolean>>({});
   const [tempTimeSlot, setTempTimeSlot] = useState<Record<string, Date>>({});
-  const [isShareModalVisible, setIsShareModalVisible] = useState(false);
 
   useEffect(() => {
     loadPreferences();
@@ -312,116 +302,17 @@ export default function CalendarPreferencesScreen() {
     return `${API_BASE_URL}/public/calendar/${userId}.html`;
   };
 
-  const shareCalendarLink = () => {
+  // Share the booking link straight to the OS share sheet — no intermediate picker.
+  const shareCalendarLink = async () => {
     const link = getCalendarLink();
     if (!link) {
       Alert.alert('Error', 'Unable to generate calendar link');
       return;
     }
-    setIsShareModalVisible(true);
-  };
 
-  const shareOptions: ShareOption[] = [
-    {
-      id: 'whatsapp',
-      name: 'WhatsApp',
-      icon: 'whatsapp',
-      color: '#25D366',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Schedule a meeting with me: ${link}`;
-        Linking.openURL(`whatsapp://send?text=${encodeURIComponent(message)}`).catch(() => {
-          Alert.alert('Error', 'WhatsApp is not installed on your device');
-        });
-      }
-    },
-    {
-      id: 'telegram',
-      name: 'Telegram',
-      icon: 'send',
-      color: '#0088cc',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Schedule a meeting with me: ${link}`;
-        Linking.openURL(`tg://msg?text=${encodeURIComponent(message)}`).catch(() => {
-          Alert.alert('Error', 'Telegram is not installed on your device');
-        });
-      }
-    },
-    {
-      id: 'email',
-      name: 'Email',
-      icon: 'email',
-      color: '#EA4335',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Hello,\n\Schedule a meeting with me using this link: ${link}\n\nBest regards`;
-        const emailUrl = `mailto:?subject=${encodeURIComponent('Book a Meeting')}&body=${encodeURIComponent(message)}`;
-        Linking.openURL(emailUrl).catch(() => {
-          Alert.alert('Error', 'Could not open email client');
-        });
-      }
-    },
-    {
-      id: 'linkedin',
-      name: 'LinkedIn',
-      icon: 'linkedin',
-      color: '#0077B5',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Schedule a meeting with me!`;
-        const linkedinUrl = `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(link)}&summary=${encodeURIComponent(message)}`;
-        Linking.openURL(linkedinUrl).catch(() => {
-          Alert.alert('Error', 'Could not open LinkedIn');
-        });
-      }
-    },
-    {
-      id: 'more',
-      name: 'More',
-      icon: 'more-horiz',
-      color: '#6B7280',
-      action: async () => {
-        const link = getCalendarLink();
-        if (!link) {
-          Alert.alert('Error', 'Unable to generate calendar link');
-          return;
-        }
-        const message = `Schedule a meeting with me!`;
-        try {
-          await Share.share({
-            message: `${message}\n\n${link}`,
-            url: link,
-            title: 'My Calendar Booking Link'
-          });
-        } catch (error) {
-          Alert.alert('Error', 'Could not open share options');
-        }
-      }
-    }
-  ];
-
-  const handlePlatformSelect = (platform: string) => {
-    const selectedOption = shareOptions.find(opt => opt.id === platform);
-    if (selectedOption) {
-      selectedOption.action();
-      setIsShareModalVisible(false);
+    const result = await presentShareSheet(buildCalendarShare(link));
+    if (result.outcome === 'failed') {
+      Alert.alert('Error', 'Could not open share options');
     }
   };
 
@@ -1397,51 +1288,6 @@ export default function CalendarPreferencesScreen() {
         </TouchableWithoutFeedback>
       )}
 
-      {/* Share Modal */}
-      <Modal
-        visible={isShareModalVisible}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => {
-          setIsShareModalVisible(false);
-        }}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.shareModalContent}>
-            <TouchableOpacity
-              style={styles.closeButton}
-              onPress={() => {
-                setIsShareModalVisible(false);
-              }}
-            >
-              <MaterialIcons name="close" size={24} color={COLORS.black} />
-            </TouchableOpacity>
-
-            <Text style={styles.shareModalTitle}>Share via</Text>
-            <View style={styles.shareOptions}>
-              {shareOptions.map((option) => (
-                <TouchableOpacity
-                  key={option.id}
-                  style={styles.shareOption}
-                  onPress={() => handlePlatformSelect(option.id)}
-                >
-                  <View style={[styles.iconCircle, { backgroundColor: option.color }]}>
-                    {option.id === 'whatsapp' ? (
-                      <MaterialCommunityIcons name="whatsapp" size={22} color={COLORS.white} />
-                    ) : option.id === 'linkedin' ? (
-                      <MaterialCommunityIcons name="linkedin" size={22} color={COLORS.white} />
-                    ) : (
-                      <MaterialIcons name={option.icon as 'send' | 'email' | 'more-horiz'} size={22} color={COLORS.white} />
-                    )}
-                  </View>
-                  <Text style={styles.shareOptionText} numberOfLines={1}>{option.name}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-          </View>
-        </View>
-      </Modal>
-
       {/* Blocked Dates Modal */}
       <Modal
         visible={showBlockedDatesModal}
@@ -2111,61 +1957,6 @@ const styles = StyleSheet.create({
   },
   removeBlockedButton: {
     padding: 5,
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  closeButton: {
-    position: 'absolute',
-    top: 10,
-    right: 10,
-  },
-  shareOptions: {
-    flexDirection: 'row',
-    justifyContent: 'space-evenly',
-    width: '100%',
-    paddingHorizontal: 5,
-  },
-  shareOption: {
-    alignItems: 'center',
-    padding: 4,
-    flex: 1,
-    maxWidth: 60,
-  },
-  shareOptionText: {
-    fontSize: 10,
-    color: COLORS.black,
-    marginTop: 4,
-    textAlign: 'center',
-    fontWeight: '500',
-  },
-  iconCircle: {
-    width: 45,
-    height: 45,
-    borderRadius: 22.5,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  shareModalContent: {
-    backgroundColor: COLORS.white,
-    padding: 30,
-    borderRadius: 24,
-    width: '90%',
-    maxWidth: 400,
-    alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 20 },
-    shadowOpacity: 0.3,
-    shadowRadius: 60,
-    elevation: 20,
-  },
-  shareModalTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 20,
   },
 });
 
